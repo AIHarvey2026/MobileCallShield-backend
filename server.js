@@ -14,13 +14,15 @@ const { profanity } = require('@2toad/profanity');
 const cron = require('node-cron');
 const { Readable } = require('stream');
 
+const { fetchAndStoreTwilioCalls } = require('./services/twilioStatsService');
+const { fetchAndStoreStrideStats } = require('./services/strideService');
+
 // 1. Initialize Express FIRST
 const app = express();
 const PORT = process.env.PORT || 3000;
 
 // Trust reverse proxy (Render) for express-rate-limit
 app.set('trust proxy', 1);
-app.use(bodyParser.urlencoded({ extended: true }));
 
 // 2. Database Connection (PostgreSQL on Render)
 const pool = new Pool({
@@ -31,9 +33,8 @@ const pool = new Pool({
 });
 
 // 3. Global Middleware & Static Files
-app.use(express.static('public'));
 app.use(express.static(path.join(__dirname, 'public')));
-app.use(bodyParser.urlencoded({ extended: false }));
+app.use(bodyParser.urlencoded({ extended: true }));
 app.use(express.json());
 
 // Configuration & Constants
@@ -65,7 +66,7 @@ const authLimiter = rateLimit({
     legacyHeaders: false,
     message: {
         success: false,
-        error: "Too many authentication attempts from this device. Please try again after 15 minutes."
+        error: 'Too many authentication attempts from this device. Please try again after 15 minutes.'
     }
 });
 
@@ -227,9 +228,96 @@ async function logAuditEvent(dbClient, { dependentUserId, performedByUserId, rol
     }
 }
 
-// -----------------------------------------------------------------------------------------
+async function writeAuditLog(dbPool, {
+    dependentUserId,
+    performedByUserId = null,
+    performedByRole = 'owner',
+    actionType,
+    changes = {}
+}) {
+    if (!dependentUserId || !actionType) return;
+
+    await dbPool.query(
+        `INSERT INTO audit_logs (
+            dependent_user_id,
+            performed_by_user_id,
+            performed_by_role,
+            action_type,
+            changes_json
+         )
+         VALUES ($1, $2, $3, $4, $5)`,
+        [
+            dependentUserId,
+            performedByUserId,
+            performedByRole,
+            actionType,
+            JSON.stringify(changes)
+        ]
+    );
+}
+
+function getNext8AmCentralDate(now = new Date()) {
+    const formatter = new Intl.DateTimeFormat('en-US', {
+        timeZone: 'America/Chicago',
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: false
+    });
+
+    const parts = formatter.formatToParts(now).reduce((acc, p) => {
+        if (p.type !== 'literal') acc[p.type] = p.value;
+        return acc;
+    }, {});
+
+    let year = parseInt(parts.year, 10);
+    let month = parseInt(parts.month, 10);
+    let day = parseInt(parts.day, 10);
+    const currentHour = parseInt(parts.hour, 10);
+
+    if (currentHour >= 8) {
+        const advance = new Date(Date.UTC(year, month - 1, day + 1));
+        year = advance.getUTCFullYear();
+        month = advance.getUTCMonth() + 1;
+        day = advance.getUTCDate();
+    }
+
+    const probeUtc = new Date(Date.UTC(year, month - 1, day, 14, 0, 0));
+    const tzName = new Intl.DateTimeFormat('en-US', {
+        timeZone: 'America/Chicago',
+        timeZoneName: 'short'
+    }).formatToParts(probeUtc).find((p) => p.type === 'timeZoneName')?.value;
+
+    const offset = tzName === 'CDT' ? '-05:00' : '-06:00';
+    const mm = String(month).padStart(2, '0');
+    const dd = String(day).padStart(2, '0');
+
+    return new Date(`${year}-${mm}-${dd}T08:00:00${offset}`);
+}
+
+async function getGuardianSettings(userId) {
+    let res = await pool.query(
+        'SELECT * FROM guardian_settings WHERE user_id = $1',
+        [userId]
+    );
+
+    if (res.rows.length === 0) {
+        res = await pool.query(
+            `INSERT INTO guardian_settings
+                (user_id, threat_feed_enabled, remote_shield_enabled, emergency_actions_enabled, check_ins_enabled)
+             VALUES ($1, true, true, true, false)
+             RETURNING *`,
+            [userId]
+        );
+    }
+    return res.rows[0];
+}
+
+// ----------------------------------------------------
 // 4. JWT Authentication Middleware
-// -----------------------------------------------------------------------------------------
+// ----------------------------------------------------
 const authenticateToken = (req, res, next) => {
     const authHeader = req.headers['authorization'];
     const token = authHeader && authHeader.split(' ')[1];
@@ -276,7 +364,6 @@ app.get('/api/admin/users', authenticateToken, async (req, res) => {
     }
 });
 
-// Inventory Check Endpoint
 app.get('/api/admin/check-number-inventory', async (req, res) => {
     try {
         const query = 'SELECT COUNT(*) FROM twilio_numbers WHERE user_id IS NULL OR is_active = false';
@@ -299,10 +386,92 @@ app.get('/api/admin/check-number-inventory', async (req, res) => {
     }
 });
 
+app.get('/api/admin/regional-hubs-stats', authenticateToken, async (req, res) => {
+    try {
+        const query = `
+            SELECT
+                h.id AS hub_id,
+                h.hub_code,
+                h.hub_name,
+                STRING_AGG(DISTINCT ac.area_code, ', ') AS area_codes,
+                COUNT(n.id) FILTER (WHERE n.user_id IS NULL OR n.status = 'unassigned')::integer AS unassigned_count,
+                COUNT(n.id)::integer AS total_count
+            FROM regional_hubs h
+            LEFT JOIN hub_area_codes ac ON h.id = ac.hub_id
+            LEFT JOIN twilio_numbers n ON h.id = n.hub_id AND n.is_active = true
+            WHERE h.is_active = true
+            GROUP BY h.id, h.hub_code, h.hub_name
+            ORDER BY h.id ASC;
+        `;
+        const result = await pool.query(query);
+        res.json({ success: true, hubs: result.rows });
+    } catch (err) {
+        console.error('❌ Error fetching regional hub stats:', err);
+        res.status(500).json({ success: false, error: err.message });
+    }
+});
+
+app.post('/api/admin/provision-hub-numbers', async (req, res) => {
+    let { hubId, count = 1 } = req.body;
+    count = parseInt(count, 10) || 1;
+
+    try {
+        const acQuery = `SELECT area_code FROM hub_area_codes WHERE hub_id = $1;`;
+        const acResult = await pool.query(acQuery, [hubId]);
+
+        if (acResult.rows.length === 0) {
+            return res.status(400).json({ success: false, error: 'No area codes configured for this hub.' });
+        }
+
+        const targetAreaCode = acResult.rows[0].area_code;
+        console.log(`🔍 Searching for ${count} numbers in area code ${targetAreaCode} for hub ID ${hubId}...`);
+
+        const availableNumbers = await twilioClient.availablePhoneNumbers('US')
+            .local
+            .list({ areaCode: targetAreaCode, limit: count });
+
+        if (availableNumbers.length === 0) {
+            return res.status(404).json({ success: false, error: `No Twilio numbers available in area code ${targetAreaCode}.` });
+        }
+
+        let addedCount = 0;
+        const newlyAdded = [];
+
+        for (const avail of availableNumbers) {
+            try {
+                const purchasedNumber = await twilioClient.incomingPhoneNumbers.create({
+                    phoneNumber: avail.phoneNumber,
+                    voiceUrl: 'https://mobilecallshield-backend.onrender.com/api/twilio/voice',
+                    voiceMethod: 'POST'
+                });
+
+                const insertQuery = `
+                    INSERT INTO twilio_numbers (phone_number, twilio_sid, hub_id, user_id, status, is_active)
+                    VALUES ($1, $2, $3, NULL, 'unassigned', true)
+                    RETURNING id, phone_number, hub_id, status;
+                `;
+                const dbResult = await pool.query(insertQuery, [purchasedNumber.phoneNumber, purchasedNumber.sid, hubId]);
+                newlyAdded.push(dbResult.rows[0]);
+                addedCount++;
+            } catch (purchaseErr) {
+                console.error(`⚠️ Failed to buy ${avail.phoneNumber}:`, purchaseErr.message);
+            }
+        }
+
+        res.json({
+            success: true,
+            message: `Successfully provisioned ${addedCount} numbers to hub!`,
+            numbers: newlyAdded
+        });
+    } catch (err) {
+        console.error('❌ Error provisioning hub numbers:', err);
+        res.status(500).json({ success: false, error: err.message });
+    }
+});
+
 // ----------------------------------------------------
 // Authentication & Setup Routes
 // ----------------------------------------------------
-
 app.post('/api/auth/register', authLimiter, async (req, res) => {
     const {
         name,
@@ -317,7 +486,6 @@ app.post('/api/auth/register', authLimiter, async (req, res) => {
         accountType
     } = req.body;
 
-    // 1. Strict Validation for Required Fields
     if (!password || !email || !pin || !accountType) {
         return res.status(400).json({
             error: 'Email, password, PIN, and accountType (protectee, guardian, or solo) are required.'
@@ -339,7 +507,6 @@ app.post('/api/auth/register', authLimiter, async (req, res) => {
     try {
         await client.query('BEGIN');
 
-        // Sanitize greeting name if provided
         let sanitizedMessageName = null;
         try {
             sanitizedMessageName = sanitizeAndValidateMessageName(messageName);
@@ -348,7 +515,6 @@ app.post('/api/auth/register', authLimiter, async (req, res) => {
             return res.status(400).json({ error: validationErr.message });
         }
 
-        // 2. Duplicate Account Check (Owner Phone or Email)
         const existingUser = await client.query(
             'SELECT id FROM users WHERE ($1::text IS NOT NULL AND owner_phone = $1) OR email = $2',
             [realPhone, email]
@@ -364,20 +530,19 @@ app.post('/api/auth/register', authLimiter, async (req, res) => {
 
         const finalQuestion = securityQuestion && securityQuestion.trim() !== ''
             ? securityQuestion.trim()
-            : "What was the name of your first pet?";
+            : 'What was the name of your first pet?';
 
         const finalAnswer = securityAnswer && securityAnswer.trim() !== ''
             ? securityAnswer.trim().toLowerCase()
-            : "fluffy";
+            : 'fluffy';
 
         const trialEnd = new Date();
         trialEnd.setDate(trialEnd.getDate() + 14);
 
-        // 3. Insert New User
         const newUser = await client.query(
             `INSERT INTO users (
-                user_name, owner_phone, email, password, pin, passcode, 
-                message_name, security_question, security_answer, 
+                user_name, owner_phone, email, password, pin, passcode,
+                message_name, security_question, security_answer,
                 subscription_status, trial_ends_at, created_at
              )
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'trialing', $10, NOW())
@@ -387,7 +552,6 @@ app.post('/api/auth/register', authLimiter, async (req, res) => {
 
         const newUserId = newUser.rows[0].id;
 
-        // 4. Regional Hub Phone Number Assignment Logic
         let assignedPhoneNumber = null;
         let phoneRow = null;
 
@@ -425,33 +589,29 @@ app.post('/api/auth/register', authLimiter, async (req, res) => {
             assignedPhoneNumber = phoneRow.phone_number;
 
             await client.query(
-                `UPDATE twilio_numbers SET user_id = $1, is_active = true WHERE id = $2`,
+                'UPDATE twilio_numbers SET user_id = $1, is_active = true WHERE id = $2',
                 [newUserId, phoneRow.id]
             );
 
             await client.query(
-                `UPDATE users SET twilio_screening_number = $1 WHERE id = $2`,
+                'UPDATE users SET twilio_screening_number = $1 WHERE id = $2',
                 [assignedPhoneNumber, newUserId]
             );
         }
 
-        // 5. Audit Logging for Account Registration
-        if (typeof logAuditEvent === 'function') {
-            await logAuditEvent(client, {
-                dependentUserId: newUserId,
-                performedByUserId: newUserId,
-                role: normalizedAccountType === 'protectee' ? 'protectee' : normalizedAccountType,
-                actionType: 'ACCOUNT_REGISTERED',
-                changes: {
-                    accountType: normalizedAccountType,
-                    assignedTwilioNumber: assignedPhoneNumber
-                }
-            });
-        }
+        await logAuditEvent(client, {
+            dependentUserId: newUserId,
+            performedByUserId: newUserId,
+            role: normalizedAccountType === 'protectee' ? 'protectee' : normalizedAccountType,
+            actionType: 'ACCOUNT_REGISTERED',
+            changes: {
+                accountType: normalizedAccountType,
+                assignedTwilioNumber: assignedPhoneNumber
+            }
+        });
 
         await client.query('COMMIT');
 
-        // 6. Return Success Response & Auth Token
         res.status(201).json({
             success: true,
             message: 'User registered successfully!',
@@ -479,7 +639,6 @@ app.post('/api/auth/register', authLimiter, async (req, res) => {
     }
 });
 
-//Login
 app.post('/api/auth/login', authLimiter, async (req, res) => {
     const { email, password } = req.body;
     try {
@@ -527,13 +686,12 @@ app.get('/api/settings', (req, res) => {
     res.json({
         success: true,
         settings: {
-            app_name: "Mobile Call Shield",
-            logo_url: ""
+            app_name: 'Mobile Call Shield',
+            logo_url: ''
         }
     });
 });
 
-// Get the latest MCS version
 app.get('/api/app-version/latest', async (req, res) => {
     try {
         const platform = (req.query.platform || 'all').trim().toLowerCase();
@@ -588,8 +746,6 @@ app.get('/api/user/profile', async (req, res) => {
             user.message_name?.trim() ||
             null;
 
-        console.log(`[Backend Profile] Found user record:`, user);
-
         res.json({
             user: {
                 id: user.id,
@@ -607,8 +763,6 @@ app.get('/api/user/profile', async (req, res) => {
         res.status(500).json({ error: 'Internal server error' });
     }
 });
-
-//Deactivate user (No Primary Guardian, user pin, Primary Guardian (primary Guardian pin))
 
 app.post('/api/user/deactivate', async (req, res) => {
     const { userId, guardianPin, actorUserId } = req.body;
@@ -665,7 +819,7 @@ app.post('/api/user/deactivate', async (req, res) => {
 
             const primaryId = user.primary_guardian_id || effectiveActorId;
             const guardianUserRes = await dbClient.query(
-                `SELECT pin, guardian_code FROM users WHERE id = $1`,
+                'SELECT pin, guardian_code FROM users WHERE id = $1',
                 [primaryId]
             );
             const expectedPin =
@@ -723,6 +877,7 @@ app.post('/api/user/deactivate', async (req, res) => {
         dbClient.release();
     }
 });
+
 app.put('/api/user/toggle-shield', async (req, res) => {
     const { userId, isEnabled, pin, actorUserId } = req.body;
     const targetUserId = parseInt(userId, 10);
@@ -763,7 +918,6 @@ app.put('/api/user/toggle-shield', async (req, res) => {
         const actor = await resolveActorRole(dbClient, targetUserId, effectiveActorId);
 
         if (isEnabled === false) {
-            // If a primary guardian is assigned, only the primary guardian can turn off Call Shield
             if (hasPrimaryGuardian && !actor.isPrimary) {
                 await logAuditEvent(dbClient, {
                     dependentUserId: targetUserId,
@@ -782,7 +936,6 @@ app.put('/api/user/toggle-shield', async (req, res) => {
                 });
             }
 
-            // If no primary guardian is assigned (or when a PIN is provided), validate PIN
             const dbPin = userRow.guardian_code || userRow.pin || '1234';
             if (pin && String(pin).trim() !== String(dbPin).trim()) {
                 return res.status(401).json({ success: false, error: 'Incorrect PIN.' });
@@ -844,7 +997,7 @@ app.post('/api/user/resume-shield', async (req, res) => {
         }
 
         const existing = await dbClient.query(
-            `SELECT pause_mode, pause_until FROM users WHERE id = $1`,
+            'SELECT pause_mode, pause_until FROM users WHERE id = $1',
             [parsedUserId]
         );
 
@@ -980,608 +1133,36 @@ app.post('/api/user/pause-shield', async (req, res) => {
     }
 });
 
-app.get('/api/user/profile', async (req, res) => {
-    try {
-        const userId = req.query.userId;
-        console.log(`[Backend Profile] Incoming request for userId: ${userId}`);
+app.get('/api/user/pause-status/:userId', async (req, res) => {
+    const parsedUserId = parseInt(req.params.userId, 10);
 
-        const result = await pool.query(
-            `SELECT id, email, user_name, message_name, carrier_name, twilio_screening_number, subscription_status
-             FROM users
-             WHERE id = $1`,
-            [userId]
-        );
-
-        if (result.rows.length === 0) {
-            console.log(`[Backend Profile] User not found for id: ${userId}`);
-            return res.status(404).json({ error: 'User not found' });
-        }
-
-        const user = result.rows[0];
-        const displayName =
-            user.user_name?.trim() ||
-            user.message_name?.trim() ||
-            null;
-
-        console.log(`[Backend Profile] Found user record:`, user);
-
-        res.json({
-            user: {
-                id: user.id,
-                name: displayName,
-                user_name: user.user_name,
-                message_name: user.message_name,
-                email: user.email,
-                carrier_name: user.carrier_name,
-                assignedTwilioNumber: user.twilio_screening_number,
-                subscriptionStatus: user.subscription_status
-            }
-        });
-    } catch (err) {
-        console.error('[Backend Profile] Error fetching user profile:', err);
-        res.status(500).json({ error: 'Internal server error' });
-    }
-});
-
-// ----------------------------------------------------
-// Guardian & Trusted Contacts Management
-// ----------------------------------------------------
-
-app.get('/api/guardians/my-guardians/:userId', async (req, res) => {
-    const dependentUserId = parseInt(req.params.userId, 10);
-    if (!dependentUserId || isNaN(dependentUserId)) {
-        return res.status(400).json({ success: false, error: 'Valid userId is required.' });
+    if (isNaN(parsedUserId)) {
+        return res.status(400).json({ success: false, error: 'Invalid userId' });
     }
 
     try {
         const result = await pool.query(
-            `SELECT ag.id AS relationship_id,
-                    ag.guardian_user_id,
-                    u.user_name AS name,
-                    u.owner_phone AS phone_number,
-                    u.email,
-                    ag.permission_level,
-                    ag.created_at
-             FROM account_guardians ag
-             JOIN users u ON ag.guardian_user_id = u.id
-             WHERE ag.dependent_user_id = $1
-               AND ag.is_active = true
-             ORDER BY CASE WHEN ag.permission_level = 'primary' THEN 0 ELSE 1 END, ag.id ASC`,
-            [dependentUserId]
+            'SELECT pause_mode, pause_until FROM users WHERE id = $1',
+            [parsedUserId]
         );
+
+        if (result.rowCount === 0) {
+            return res.status(404).json({ success: false, error: 'User not found' });
+        }
+
+        const row = result.rows[0];
+        const now = new Date();
+        const isPaused = row.pause_until && new Date(row.pause_until) > now;
 
         return res.json({
             success: true,
-            guardians: result.rows
+            isPaused: Boolean(isPaused),
+            pauseMode: isPaused ? row.pause_mode : null,
+            pauseUntil: isPaused ? row.pause_until : null
         });
-    } catch (err) {
-        console.error('Error fetching guardians for protectee:', err);
-        return res.status(500).json({ success: false, error: 'Server error fetching guardians.' });
-    }
-});
-
-
-// Example: GET /api/guardians/my-protectees/:guardianUserId
-app.get('/api/guardians/my-protectees/:guardianUserId', async (req, res) => {
-    const guardianUserId = parseInt(req.params.guardianUserId, 10);
-    if (!guardianUserId || isNaN(guardianUserId)) {
-        return res.status(400).json({ success: false, error: 'Valid guardianUserId is required.' });
-    }
-
-    try {
-        const result = await pool.query(
-            `SELECT ag.id AS relationship_id,
-                    ag.dependent_user_id,
-                    u.user_name AS name,
-                    u.owner_phone AS phone_number,
-                    ag.permission_level AS relationship,
-                    ag.created_at
-             FROM account_guardians ag
-             JOIN users u ON ag.dependent_user_id = u.id
-             WHERE ag.guardian_user_id = $1
-             ORDER BY u.user_name ASC, ag.id ASC`,
-            [guardianUserId]
-        );
-
-        return res.json({
-            success: true,
-            protectees: result.rows
-        });
-    } catch (err) {
-        console.error('Error fetching protectees for guardian:', err);
-        return res.status(500).json({ success: false, error: 'Server error fetching protectees.' });
-    }
-});
-
-app.get('/api/trusted-contacts/:userId', async (req, res) => {
-    const { userId } = req.params;
-    try {
-        const query = `
-            SELECT id, name, phone_number, is_guardian, is_primary
-            FROM trusted_contacts
-            WHERE user_id = $1
-            ORDER BY name ASC
-        `;
-        const result = await pool.query(query, [userId]);
-
-        const formattedRows = result.rows.map(row => ({
-            id: row.id,
-            name: row.name,
-            phone: row.phone_number,
-            phone_number: row.phone_number,
-            is_guardian: true,
-            is_primary: row.is_primary || false
-        }));
-
-        res.json(formattedRows);
-    } catch (err) {
-        console.error("❌ Error fetching trusted contacts:", err);
-        res.status(500).json({ error: "Failed to fetch trusted contacts." });
-    }
-});
-
-
-// 1. Fetch trusted contacts for either the Owner (targetUserId === actorUserId)
-//    or a linked Protectee (actorUserId = guardianUserId, targetUserId = protecteeUserId)
-app.get('/api/trusted-contacts/:targetUserId', async (req, res) => {
-    const targetUserId = parseInt(req.params.targetUserId, 10);
-    const actorUserId = req.query.actorUserId
-        ? parseInt(req.query.actorUserId, 10)
-        : targetUserId;
-
-    if (Number.isNaN(targetUserId) || Number.isNaN(actorUserId)) {
-        return res.status(400).json({
-            success: false,
-            error: 'Invalid targetUserId or actorUserId'
-        });
-    }
-
-    try {
-        if (actorUserId !== targetUserId) {
-            const linkCheck = await pool.query(
-                `SELECT permission_level
-                 FROM public.account_guardians
-                 WHERE guardian_user_id = $1 AND dependent_user_id = $2`,
-                [actorUserId, targetUserId]
-            );
-
-            if (linkCheck.rows.length === 0) {
-                return res.status(403).json({
-                    success: false,
-                    error: 'Not authorized to view this protectee contact list'
-                });
-            }
-        }
-
-        const ownerResult = await pool.query(
-            `SELECT
-                id,
-                email,
-                user_name,
-                message_name,
-                COALESCE(
-                    NULLIF(TRIM(user_name), ''),
-                    NULLIF(TRIM(message_name), ''),
-                    email
-                ) AS display_name
-             FROM public.users
-             WHERE id = $1
-             LIMIT 1`,
-            [targetUserId]
-        );
-
-        const contactsResult = await pool.query(
-            `SELECT id, user_id, name, phone_number, relationship, created_at
-             FROM public.trusted_contacts
-             WHERE user_id = $1
-             ORDER BY name ASC, id ASC`,
-            [targetUserId]
-        );
-
-        const ownerRow = ownerResult.rows[0] || null;
-        const ownerName = ownerRow?.display_name || '';
-
-        return res.json({
-            success: true,
-            targetUserId,
-            isProtecteeList: actorUserId !== targetUserId,
-            ownerName,
-            owner: ownerRow ? { ...ownerRow, name: ownerName } : null,
-            contacts: contactsResult.rows
-        });
-    } catch (err) {
-        console.error('Error fetching trusted contacts:', err);
-        return res.status(500).json({
-            success: false,
-            error: 'Database error loading trusted contacts'
-        });
-    }
-});
-
-// 2. Add a contact to a Protectee's trusted contacts list (Primary Guardian only)
-app.post('/api/guardians/contacts', async (req, res) => {
-    const { actorUserId, targetUserId, name, phoneNumber, relationship = null } = req.body;
-
-    if (!actorUserId || !targetUserId || !name?.trim() || !phoneNumber?.trim()) {
-        return res.status(400).json({
-            success: false,
-            error: 'actorUserId, targetUserId, name, and phoneNumber are required'
-        });
-    }
-
-    try {
-        const permCheck = await pool.query(
-            `SELECT permission_level
-             FROM public.account_guardians
-             WHERE guardian_user_id = $1 AND dependent_user_id = $2`,
-            [actorUserId, targetUserId]
-        );
-
-        if (permCheck.rows.length === 0 || permCheck.rows[0].permission_level !== 'primary') {
-            return res.status(403).json({
-                success: false,
-                error: 'Only a Primary Guardian can add contacts to a protectee list'
-            });
-        }
-
-        const insertResult = await pool.query(
-            `INSERT INTO public.trusted_contacts (user_id, name, phone_number, relationship, created_at)
-             VALUES ($1, $2, $3, $4, NOW())
-             RETURNING *`,
-            [targetUserId, name.trim(), phoneNumber.trim(), relationship?.trim() || null]
-        );
-
-        await pool.query(
-            `INSERT INTO public.audit_logs (actor_user_id, target_user_id, action, details, created_at)
-             VALUES ($1, $2, 'ADD_TRUSTED_CONTACT', $3, NOW())`,
-            [
-                actorUserId,
-                targetUserId,
-                JSON.stringify({ contactId: insertResult.rows[0].id, name: name.trim() })
-            ]
-        );
-
-        return res.status(201).json({
-            success: true,
-            contact: insertResult.rows[0]
-        });
-    } catch (err) {
-        console.error('Error adding protectee contact:', err);
-        return res.status(500).json({
-            success: false,
-            error: 'Failed to add protectee contact'
-        });
-    }
-});
-
-// 3. Delete a contact from a Protectee's trusted contacts list (Primary Guardian only)
-app.delete('/api/guardians/contacts/:contactId', async (req, res) => {
-    const contactId = parseInt(req.params.contactId, 10);
-    const actorUserId = req.body?.actorUserId
-        ? parseInt(req.body.actorUserId, 10)
-        : req.query?.actorUserId
-            ? parseInt(req.query.actorUserId, 10)
-            : NaN;
-
-    if (Number.isNaN(contactId) || Number.isNaN(actorUserId)) {
-        return res.status(400).json({
-            success: false,
-            error: 'Valid contactId and actorUserId are required'
-        });
-    }
-
-    try {
-        const contactResult = await pool.query(
-            `SELECT id, user_id, name, phone_number, relationship
-             FROM public.trusted_contacts
-             WHERE id = $1`,
-            [contactId]
-        );
-
-        if (contactResult.rows.length === 0) {
-            return res.status(404).json({
-                success: false,
-                error: 'Trusted contact not found'
-            });
-        }
-
-        const existingContact = contactResult.rows[0];
-        const targetUserId = existingContact.user_id;
-
-        if (actorUserId !== targetUserId) {
-            const permCheck = await pool.query(
-                `SELECT permission_level
-                 FROM public.account_guardians
-                 WHERE guardian_user_id = $1 AND dependent_user_id = $2`,
-                [actorUserId, targetUserId]
-            );
-
-            if (permCheck.rows.length === 0 || permCheck.rows[0].permission_level !== 'primary') {
-                return res.status(403).json({
-                    success: false,
-                    error: 'Only a Primary Guardian can delete contacts from a protectee list'
-                });
-            }
-        }
-
-        await pool.query(
-            `DELETE FROM public.trusted_contacts
-             WHERE id = $1`,
-            [contactId]
-        );
-
-        await pool.query(
-            `INSERT INTO public.audit_logs (actor_user_id, target_user_id, action, details, created_at)
-             VALUES ($1, $2, 'DELETE_TRUSTED_CONTACT', $3, NOW())`,
-            [
-                actorUserId,
-                targetUserId,
-                JSON.stringify({
-                    contactId: existingContact.id,
-                    name: existingContact.name,
-                    phoneNumber: existingContact.phone_number
-                })
-            ]
-        );
-
-        return res.json({
-            success: true,
-            deletedContactId: contactId,
-            targetUserId
-        });
-    } catch (err) {
-        console.error('Error deleting trusted contact:', err);
-        return res.status(500).json({
-            success: false,
-            error: 'Failed to delete trusted contact'
-        });
-    }
-});
-
-
-app.post('/api/trusted-contacts/bulk', async (req, res) => {
-    const { userId, contacts } = req.body;
-
-    if (!userId || !contacts || !Array.isArray(contacts)) {
-        return res.status(400).json({ error: "userId and contacts array are required." });
-    }
-
-    try {
-        const client = await pool.connect();
-        try {
-            await client.query('BEGIN');
-            for (const contact of contacts) {
-                let rawPhone = "";
-                if (Array.isArray(contact.phone_numbers) && contact.phone_numbers.length > 0) {
-                    rawPhone = contact.phone_numbers[0];
-                } else if (Array.isArray(contact.phoneNumbers) && contact.phoneNumbers.length > 0) {
-                    const entry = contact.phoneNumbers[0];
-                    rawPhone = typeof entry === 'string' ? entry : (entry.number || entry.digits || '');
-                } else if (contact.phone_number) {
-                    rawPhone = contact.phone_number;
-                }
-
-                const phone = toE164(rawPhone);
-                if (!phone) continue;
-
-                const query = `
-                    INSERT INTO trusted_contacts (user_id, name, phone_number, is_guardian, is_primary)
-                    VALUES ($1, $2, $3, $4, $5)
-                    ON CONFLICT DO NOTHING
-                `;
-                await client.query(query, [
-                    userId,
-                    contact.name,
-                    phone,
-                    contact.is_guardian || false,
-                    contact.is_primary || false
-                ]);
-            }
-            await client.query('COMMIT');
-            res.status(201).json({ message: "Contacts synced successfully." });
-        } catch (dbErr) {
-            await client.query('ROLLBACK');
-            throw dbErr;
-        } finally {
-            client.release();
-        }
-    } catch (err) {
-        console.error("❌ Error bulk uploading contacts:", err);
-        res.status(500).json({ error: "Server error syncing contacts." });
-    }
-});
-
-app.delete('/api/contacts/delete', async (req, res) => {
-    const targetUserId = parseInt(req.body?.userId, 10);
-    const actorUserId = req.body?.actorUserId ? parseInt(req.body.actorUserId, 10) : targetUserId;
-    const rawPhone = String(req.body?.phoneNumber || '').trim();
-    const digitsOnly = rawPhone.replace(/\D/g, '');
-    const tenDigits = digitsOnly.length >= 10 ? digitsOnly.slice(-10) : digitsOnly;
-
-    if (!targetUserId || Number.isNaN(targetUserId) || !tenDigits) {
-        return res.status(400).json({
-            success: false,
-            error: 'Valid userId and phoneNumber are required.'
-        });
-    }
-
-    const dbClient = await pool.connect();
-    try {
-        if (actorUserId !== targetUserId) {
-            const linkCheck = await dbClient.query(
-                `SELECT permission_level
-                 FROM account_guardians
-                 WHERE guardian_user_id = $1
-                   AND dependent_user_id = $2
-                   AND is_active = true`,
-                [actorUserId, targetUserId]
-            );
-
-            if (linkCheck.rows.length === 0) {
-                return res.status(403).json({
-                    success: false,
-                    error: 'Not authorized to modify this protectee contact list.'
-                });
-            }
-        }
-
-        const deleted = await dbClient.query(
-            `DELETE FROM trusted_contacts
-             WHERE user_id = $1
-               AND RIGHT(REGEXP_REPLACE(COALESCE(phone_number, ''), '\\D', '', 'g'), 10) = $2
-             RETURNING id, name, phone_number`,
-            [targetUserId, tenDigits]
-        );
-
-        if (deleted.rowCount === 0) {
-            return res.status(404).json({
-                success: false,
-                error: 'Trusted contact not found.'
-            });
-        }
-
-        await logAuditEvent(dbClient, {
-            dependentUserId: targetUserId,
-            performedByUserId: actorUserId,
-            role: actorUserId === targetUserId ? 'protectee' : 'guardian',
-            actionType: 'DELETE_TRUSTED_CONTACT',
-            changes: {
-                deletedContacts: deleted.rows
-            }
-        });
-
-        return res.json({
-            success: true,
-            deletedCount: deleted.rowCount,
-            deleted: deleted.rows
-        });
-    } catch (err) {
-        console.error('Error deleting trusted contact:', err);
-        return res.status(500).json({
-            success: false,
-            error: 'Failed to delete trusted contact.'
-        });
-    } finally {
-        dbClient.release();
-    }
-});
-// 2. Update Primary Guardian Designation
-app.patch('/api/trusted-contacts/:contactId/primary', async (req, res) => {
-    const { contactId } = req.params;
-    const { userId, isPrimary, actorUserId } = req.body;
-    const targetUserId = parseInt(userId, 10);
-    const effectiveActorId = actorUserId || req.user?.id || targetUserId;
-
-    const dbClient = await pool.connect();
-    try {
-        const actor = await resolveActorRole(dbClient, targetUserId, effectiveActorId);
-
-        if (actor.role === 'co_guardian') {
-            await logAuditEvent(dbClient, {
-                dependentUserId: targetUserId,
-                performedByUserId: effectiveActorId,
-                role: actor.role,
-                actionType: 'DENIED_UPDATE_PRIMARY_GUARDIAN',
-                changes: { contactId, reason: 'Only primary guardian or account owner can change primary status' }
-            });
-            return res.status(403).json({
-                success: false,
-                error: 'Only the Primary Guardian or account owner can alter Primary status.'
-            });
-        }
-
-        const contactRes = await dbClient.query(
-            `SELECT phone_number FROM trusted_contacts WHERE id = $1 AND user_id = $2`,
-            [contactId, targetUserId]
-        );
-
-        if (contactRes.rowCount === 0) {
-            return res.status(404).json({ success: false, error: 'Contact not found.' });
-        }
-
-        const phone = contactRes.rows[0].phone_number;
-        const guardianUserRes = await dbClient.query(
-            `SELECT id FROM users WHERE phone_number = $1 OR owner_phone = $1 LIMIT 1`,
-            [phone]
-        );
-
-        if (guardianUserRes.rowCount > 0) {
-            const guardianUserId = guardianUserRes.rows[0].id;
-            if (isPrimary) {
-                await dbClient.query(`UPDATE users SET primary_guardian_id = $1 WHERE id = $2`, [guardianUserId, targetUserId]);
-                await dbClient.query(
-                    `UPDATE account_guardians SET permission_level = 'primary' WHERE dependent_user_id = $1 AND guardian_user_id = $2`,
-                    [targetUserId, guardianUserId]
-                );
-            }
-        }
-
-        await logAuditEvent(dbClient, {
-            dependentUserId: targetUserId,
-            performedByUserId: effectiveActorId,
-            role: actor.role,
-            actionType: 'UPDATE_PRIMARY_GUARDIAN',
-            changes: { contactId, isPrimary: Boolean(isPrimary) }
-        });
-
-        return res.json({ success: true, message: 'Primary guardian status updated.' });
-    } catch (err) {
-        console.error('Error updating primary status:', err);
-        return res.status(500).json({ success: false, error: 'Failed to update primary status.' });
-    } finally {
-        dbClient.release();
-    }
-});
-
-// Update for trusted_contacts primary management
-app.put('/api/trusted_contacts/:id', async (req, res) => {
-    const contactId = req.params.id;
-    const { name, phone_number, relationship, is_guardian, is_primary } = req.body;
-    let dbClient = null;
-
-    try {
-        dbClient = await pool.connect();
-
-        if (is_primary) {
-            const contactCheck = await dbClient.query(`SELECT user_id FROM trusted_contacts WHERE id = $1`, [contactId]);
-            if (contactCheck.rows.length > 0) {
-                const userId = contactCheck.rows[0].user_id;
-                await dbClient.query(
-                    `UPDATE trusted_contacts SET is_primary = false WHERE user_id = $1 AND id != $2`,
-                    [userId, contactId]
-                );
-            }
-        }
-
-        const updateQuery = await dbClient.query(
-            `UPDATE trusted_contacts
-             SET name = COALESCE($1, name),
-                 phone_number = COALESCE($2, phone_number),
-                 relationship = COALESCE($3, relationship),
-                 is_guardian = COALESCE($4, is_guardian),
-                 is_primary = COALESCE($5, is_primary),
-                 updated_at = NOW()
-             WHERE id = $6
-             RETURNING *`,
-            [name, phone_number, relationship, is_guardian, is_primary, contactId]
-        );
-
-        if (updateQuery.rows.length === 0) {
-            return res.status(404).json({ error: 'Trusted contact not found' });
-        }
-
-        res.json({
-            success: true,
-            message: 'Contact updated successfully',
-            contact: updateQuery.rows[0]
-        });
-    } catch (err) {
-        console.error('[Update Trusted Contact Error]:', err);
-        res.status(500).json({ error: 'Failed to update contact' });
-    } finally {
-        if (dbClient) {
-            dbClient.release();
-        }
+    } catch (error) {
+        console.error('Error getting pause status:', error);
+        return res.status(500).json({ success: false, error: error.message });
     }
 });
 
@@ -1624,7 +1205,6 @@ app.put(['/api/user/update-pin', '/api/user/update-owner-pin'], async (req, res)
             return res.status(404).json({ success: false, error: 'User not found.' });
         }
 
-        // Verify currentPin whenever it is sent (such as from ChangeOwnerPinView)
         if (currentPin !== undefined && currentPin !== null) {
             const savedPin = String(userCheck.rows[0].pin || userCheck.rows[0].guardian_code || '1234').trim();
             if (String(currentPin).trim() !== savedPin) {
@@ -1821,6 +1401,700 @@ app.post('/api/user/update-message-name', async (req, res) => {
     }
 });
 
+app.post('/api/user/settings', async (req, res) => {
+    const { userId, reportTime, isCallShieldEnabled, messageName } = req.body;
+
+    if (!userId) {
+        return res.status(400).json({ success: false, error: 'User ID is required.' });
+    }
+
+    try {
+        const upsertQuery = `
+            INSERT INTO user_settings (user_id, report_time, is_call_shield_enabled, message_name, updated_at)
+            VALUES ($1, COALESCE($2, '20:00'), COALESCE($3, true), $4, NOW())
+            ON CONFLICT (user_id)
+            DO UPDATE SET
+                report_time = COALESCE(EXCLUDED.report_time, user_settings.report_time),
+                is_call_shield_enabled = COALESCE(EXCLUDED.is_call_shield_enabled, user_settings.is_call_shield_enabled),
+                message_name = COALESCE(EXCLUDED.message_name, user_settings.message_name),
+                updated_at = NOW();
+        `;
+
+        await pool.query(upsertQuery, [userId, reportTime, isCallShieldEnabled, messageName]);
+        res.json({ success: true, message: 'User settings updated successfully.' });
+    } catch (err) {
+        console.error('Error updating user settings:', err);
+        res.status(500).json({ success: false, error: 'Server error updating settings.' });
+    }
+});
+
+// ----------------------------------------------------
+// Guardian & Trusted Contacts Management
+// ----------------------------------------------------
+app.get('/api/guardians/my-guardians/:userId', async (req, res) => {
+    const dependentUserId = parseInt(req.params.userId, 10);
+    if (!dependentUserId || isNaN(dependentUserId)) {
+        return res.status(400).json({ success: false, error: 'Valid userId is required.' });
+    }
+
+    try {
+        const result = await pool.query(
+            `SELECT ag.id AS relationship_id,
+                    ag.guardian_user_id,
+                    u.user_name AS name,
+                    u.owner_phone AS phone_number,
+                    u.email,
+                    ag.permission_level,
+                    ag.created_at
+             FROM account_guardians ag
+             JOIN users u ON ag.guardian_user_id = u.id
+             WHERE ag.dependent_user_id = $1
+               AND ag.is_active = true
+             ORDER BY CASE WHEN ag.permission_level = 'primary' THEN 0 ELSE 1 END, ag.id ASC`,
+            [dependentUserId]
+        );
+
+        return res.json({
+            success: true,
+            guardians: result.rows
+        });
+    } catch (err) {
+        console.error('Error fetching guardians for protectee:', err);
+        return res.status(500).json({ success: false, error: 'Server error fetching guardians.' });
+    }
+});
+
+app.get('/api/guardians/my-protectees/:guardianUserId', async (req, res) => {
+    const guardianUserId = parseInt(req.params.guardianUserId, 10);
+    if (!guardianUserId || isNaN(guardianUserId)) {
+        return res.status(400).json({ success: false, error: 'Valid guardianUserId is required.' });
+    }
+
+    try {
+        const result = await pool.query(
+            `SELECT ag.id AS relationship_id,
+                    ag.dependent_user_id,
+                    u.user_name AS name,
+                    u.owner_phone AS phone_number,
+                    ag.permission_level AS relationship,
+                    ag.created_at
+             FROM account_guardians ag
+             JOIN users u ON ag.dependent_user_id = u.id
+             WHERE ag.guardian_user_id = $1
+             ORDER BY u.user_name ASC, ag.id ASC`,
+            [guardianUserId]
+        );
+
+        return res.json({
+            success: true,
+            protectees: result.rows
+        });
+    } catch (err) {
+        console.error('Error fetching protectees for guardian:', err);
+        return res.status(500).json({ success: false, error: 'Server error fetching protectees.' });
+    }
+});
+
+app.get('/api/guardians/dependents/:guardianUserId', async (req, res) => {
+    const { guardianUserId } = req.params;
+    const parsedUserId = parseInt(guardianUserId, 10);
+
+    if (isNaN(parsedUserId)) {
+        return res.status(400).json({ success: false, error: 'Invalid user ID format' });
+    }
+
+    try {
+        const query = `
+            SELECT
+                u.id,
+                u.user_name AS name,
+                u.owner_phone AS phone_number,
+                COALESCE(u.is_call_shield_enabled, true) AS is_protected
+            FROM account_guardians ag
+            JOIN users u ON ag.dependent_user_id = u.id
+            WHERE ag.guardian_user_id = $1 AND ag.is_active = true
+        `;
+
+        const result = await pool.query(query, [parsedUserId]);
+
+        return res.json({
+            success: true,
+            dependents: result.rows || []
+        });
+    } catch (error) {
+        console.error('Error fetching protected dependents:', error);
+        return res.status(500).json({ success: false, error: error.message });
+    }
+});
+
+app.get('/api/trusted-contacts/:targetUserId', async (req, res) => {
+    const targetUserId = parseInt(req.params.targetUserId, 10);
+    const actorUserId = req.query.actorUserId
+        ? parseInt(req.query.actorUserId, 10)
+        : targetUserId;
+
+    if (Number.isNaN(targetUserId) || Number.isNaN(actorUserId)) {
+        return res.status(400).json({
+            success: false,
+            error: 'Invalid targetUserId or actorUserId'
+        });
+    }
+
+    try {
+        if (actorUserId !== targetUserId) {
+            const linkCheck = await pool.query(
+                `SELECT permission_level
+                 FROM public.account_guardians
+                 WHERE guardian_user_id = $1 AND dependent_user_id = $2`,
+                [actorUserId, targetUserId]
+            );
+
+            if (linkCheck.rows.length === 0) {
+                return res.status(403).json({
+                    success: false,
+                    error: 'Not authorized to view this protectee contact list'
+                });
+            }
+        }
+
+        const ownerResult = await pool.query(
+            `SELECT
+                id,
+                email,
+                user_name,
+                message_name,
+                COALESCE(
+                    NULLIF(TRIM(user_name), ''),
+                    NULLIF(TRIM(message_name), ''),
+                    email
+                ) AS display_name
+             FROM public.users
+             WHERE id = $1
+             LIMIT 1`,
+            [targetUserId]
+        );
+
+        const contactsResult = await pool.query(
+            `SELECT id, user_id, name, phone_number, relationship, is_guardian, is_primary, created_at
+             FROM public.trusted_contacts
+             WHERE user_id = $1
+             ORDER BY name ASC, id ASC`,
+            [targetUserId]
+        );
+
+        const ownerRow = ownerResult.rows[0] || null;
+        const ownerName = ownerRow?.display_name || '';
+
+        return res.json({
+            success: true,
+            targetUserId,
+            isProtecteeList: actorUserId !== targetUserId,
+            ownerName,
+            owner: ownerRow ? { ...ownerRow, name: ownerName } : null,
+            contacts: contactsResult.rows
+        });
+    } catch (err) {
+        console.error('Error fetching trusted contacts:', err);
+        return res.status(500).json({
+            success: false,
+            error: 'Database error loading trusted contacts'
+        });
+    }
+});
+
+app.post('/api/guardians/contacts', async (req, res) => {
+    const {
+        userId,
+        targetUserId,
+        name,
+        phone,
+        phoneNumber,
+        relationship,
+        isGuardian,
+        isPrimary,
+        actorUserId
+    } = req.body;
+
+    const resolvedTargetUserId = parseInt(targetUserId || userId, 10);
+    const effectiveActorId = parseInt(actorUserId || req.user?.id || resolvedTargetUserId, 10);
+    const resolvedName = String(name || '').trim();
+    const resolvedPhoneRaw = String(phone || phoneNumber || '').trim();
+
+    if (!resolvedTargetUserId || Number.isNaN(resolvedTargetUserId) || !resolvedName || !resolvedPhoneRaw) {
+        return res.status(400).json({
+            success: false,
+            error: 'User ID, name, and phone are required.'
+        });
+    }
+
+    const dbClient = await pool.connect();
+    try {
+        const actor = await resolveActorRole(dbClient, resolvedTargetUserId, effectiveActorId);
+
+        if (effectiveActorId !== resolvedTargetUserId) {
+            const permCheck = await dbClient.query(
+                `SELECT permission_level
+                 FROM public.account_guardians
+                 WHERE guardian_user_id = $1 AND dependent_user_id = $2 AND is_active = true`,
+                [effectiveActorId, resolvedTargetUserId]
+            );
+
+            if (permCheck.rows.length === 0 || permCheck.rows[0].permission_level !== 'primary') {
+                await logAuditEvent(dbClient, {
+                    dependentUserId: resolvedTargetUserId,
+                    performedByUserId: effectiveActorId,
+                    role: actor.role,
+                    actionType: 'DENIED_ADD_TRUSTED_CONTACT',
+                    changes: { name: resolvedName, phone: resolvedPhoneRaw, reason: 'Only primary guardian can add contacts' }
+                });
+                return res.status(403).json({
+                    success: false,
+                    error: 'Only a Primary Guardian can add contacts to a protectee list.'
+                });
+            }
+        }
+
+        if (isGuardian && actor.role === 'co_guardian') {
+            await logAuditEvent(dbClient, {
+                dependentUserId: resolvedTargetUserId,
+                performedByUserId: effectiveActorId,
+                role: actor.role,
+                actionType: 'DENIED_ADD_CO_GUARDIAN',
+                changes: { name: resolvedName, phone: resolvedPhoneRaw, reason: 'Only primary guardian or account owner can add guardians' }
+            });
+            return res.status(403).json({
+                success: false,
+                error: 'Only the Primary Guardian can assign additional guardians.'
+            });
+        }
+
+        const normalizedPhone = toE164(resolvedPhoneRaw) || resolvedPhoneRaw;
+
+        const contactResult = await dbClient.query(
+            `INSERT INTO trusted_contacts (user_id, name, phone_number, relationship, is_guardian, is_primary)
+             VALUES ($1, $2, $3, $4, $5, $6)
+             RETURNING id, name, phone_number, relationship, is_guardian, is_primary`,
+            [
+                resolvedTargetUserId,
+                resolvedName,
+                normalizedPhone,
+                relationship?.trim() || 'Family',
+                Boolean(isGuardian),
+                Boolean(isPrimary)
+            ]
+        );
+        const newContact = contactResult.rows[0];
+
+        let effectiveIsPrimary = Boolean(isPrimary);
+
+        if (isGuardian) {
+            const guardianUserRes = await dbClient.query(
+                'SELECT id FROM users WHERE phone_number = $1 OR owner_phone = $1 LIMIT 1',
+                [normalizedPhone]
+            );
+            if (guardianUserRes.rowCount > 0) {
+                const guardianUserId = guardianUserRes.rows[0].id;
+
+                const existingPrimaryRes = await dbClient.query(
+                    `SELECT u.primary_guardian_id,
+                            EXISTS (
+                                SELECT 1
+                                FROM account_guardians ag
+                                WHERE ag.dependent_user_id = $1
+                                  AND ag.is_active = true
+                                  AND ag.permission_level = 'primary'
+                            ) AS has_primary_row
+                     FROM users u
+                     WHERE u.id = $1`,
+                    [resolvedTargetUserId]
+                );
+
+                const hasExistingPrimary = Boolean(
+                    existingPrimaryRes.rows[0]?.primary_guardian_id ||
+                    existingPrimaryRes.rows[0]?.has_primary_row
+                );
+
+                effectiveIsPrimary = Boolean(isPrimary) || !hasExistingPrimary;
+                const permLevel = effectiveIsPrimary ? 'primary' : 'standard';
+
+                if (effectiveIsPrimary) {
+                    await dbClient.query(
+                        `UPDATE account_guardians
+                         SET permission_level = 'standard'
+                         WHERE dependent_user_id = $1
+                           AND guardian_user_id != $2
+                           AND permission_level = 'primary'`,
+                        [resolvedTargetUserId, guardianUserId]
+                    );
+                }
+
+                await dbClient.query(
+                    `INSERT INTO account_guardians (dependent_user_id, guardian_user_id, permission_level, is_active)
+                     VALUES ($1, $2, $3, true)
+                     ON CONFLICT (dependent_user_id, guardian_user_id)
+                     DO UPDATE SET permission_level = EXCLUDED.permission_level, is_active = true`,
+                    [resolvedTargetUserId, guardianUserId, permLevel]
+                );
+
+                if (effectiveIsPrimary) {
+                    await dbClient.query(
+                        'UPDATE users SET primary_guardian_id = $1 WHERE id = $2',
+                        [guardianUserId, resolvedTargetUserId]
+                    );
+                }
+            }
+        }
+
+        await logAuditEvent(dbClient, {
+            dependentUserId: resolvedTargetUserId,
+            performedByUserId: effectiveActorId,
+            role: actor.role,
+            actionType: isGuardian ? 'ADD_CO_GUARDIAN' : 'ADD_TRUSTED_CONTACT',
+            changes: {
+                contactId: newContact.id,
+                name: resolvedName,
+                phone: normalizedPhone,
+                isGuardian: Boolean(isGuardian),
+                isPrimary: effectiveIsPrimary
+            }
+        });
+
+        return res.status(201).json({
+            success: true,
+            contact: {
+                ...newContact,
+                is_primary: effectiveIsPrimary
+            }
+        });
+    } catch (err) {
+        console.error('Error creating contact/guardian:', err);
+        return res.status(500).json({ success: false, error: 'Server error saving contact.' });
+    } finally {
+        dbClient.release();
+    }
+});
+
+app.delete('/api/guardians/contacts/:contactId', async (req, res) => {
+    const contactId = parseInt(req.params.contactId, 10);
+    const actorUserId = req.body?.actorUserId
+        ? parseInt(req.body.actorUserId, 10)
+        : req.query?.actorUserId
+            ? parseInt(req.query.actorUserId, 10)
+            : NaN;
+
+    if (Number.isNaN(contactId) || Number.isNaN(actorUserId)) {
+        return res.status(400).json({
+            success: false,
+            error: 'Valid contactId and actorUserId are required'
+        });
+    }
+
+    try {
+        const contactResult = await pool.query(
+            `SELECT id, user_id, name, phone_number, relationship
+             FROM public.trusted_contacts
+             WHERE id = $1`,
+            [contactId]
+        );
+
+        if (contactResult.rows.length === 0) {
+            return res.status(404).json({
+                success: false,
+                error: 'Trusted contact not found'
+            });
+        }
+
+        const existingContact = contactResult.rows[0];
+        const targetUserId = existingContact.user_id;
+
+        if (actorUserId !== targetUserId) {
+            const permCheck = await pool.query(
+                `SELECT permission_level
+                 FROM public.account_guardians
+                 WHERE guardian_user_id = $1 AND dependent_user_id = $2`,
+                [actorUserId, targetUserId]
+            );
+
+            if (permCheck.rows.length === 0 || permCheck.rows[0].permission_level !== 'primary') {
+                return res.status(403).json({
+                    success: false,
+                    error: 'Only a Primary Guardian can delete contacts from a protectee list'
+                });
+            }
+        }
+
+        await pool.query(
+            'DELETE FROM public.trusted_contacts WHERE id = $1',
+            [contactId]
+        );
+
+        await writeAuditLog(pool, {
+            dependentUserId: targetUserId,
+            performedByUserId: actorUserId,
+            performedByRole: actorUserId === targetUserId ? 'owner' : 'primary_guardian',
+            actionType: 'DELETE_TRUSTED_CONTACT',
+            changes: {
+                contactId: existingContact.id,
+                name: existingContact.name,
+                phoneNumber: existingContact.phone_number
+            }
+        });
+
+        return res.json({
+            success: true,
+            deletedContactId: contactId,
+            targetUserId
+        });
+    } catch (err) {
+        console.error('Error deleting trusted contact:', err);
+        return res.status(500).json({
+            success: false,
+            error: 'Failed to delete trusted contact'
+        });
+    }
+});
+
+app.post('/api/trusted-contacts/bulk', async (req, res) => {
+    const { userId, contacts } = req.body;
+
+    if (!userId || !contacts || !Array.isArray(contacts)) {
+        return res.status(400).json({ error: 'userId and contacts array are required.' });
+    }
+
+    const client = await pool.connect();
+    try {
+        await client.query('BEGIN');
+        for (const contact of contacts) {
+            let rawPhone = '';
+            if (Array.isArray(contact.phone_numbers) && contact.phone_numbers.length > 0) {
+                rawPhone = contact.phone_numbers[0];
+            } else if (Array.isArray(contact.phoneNumbers) && contact.phoneNumbers.length > 0) {
+                const entry = contact.phoneNumbers[0];
+                rawPhone = typeof entry === 'string' ? entry : (entry.number || entry.digits || '');
+            } else if (contact.phone_number) {
+                rawPhone = contact.phone_number;
+            }
+
+            const phone = toE164(rawPhone);
+            if (!phone) continue;
+
+            const query = `
+                INSERT INTO trusted_contacts (user_id, name, phone_number, is_guardian, is_primary)
+                VALUES ($1, $2, $3, $4, $5)
+                ON CONFLICT DO NOTHING
+            `;
+            await client.query(query, [
+                userId,
+                contact.name,
+                phone,
+                contact.is_guardian || false,
+                contact.is_primary || false
+            ]);
+        }
+        await client.query('COMMIT');
+        res.status(201).json({ message: 'Contacts synced successfully.' });
+    } catch (err) {
+        await client.query('ROLLBACK');
+        console.error('❌ Error bulk uploading contacts:', err);
+        res.status(500).json({ error: 'Server error syncing contacts.' });
+    } finally {
+        client.release();
+    }
+});
+
+app.delete('/api/contacts/delete', async (req, res) => {
+    const targetUserId = parseInt(req.body?.userId, 10);
+    const actorUserId = req.body?.actorUserId ? parseInt(req.body.actorUserId, 10) : targetUserId;
+    const rawPhone = String(req.body?.phoneNumber || '').trim();
+    const digitsOnly = rawPhone.replace(/\D/g, '');
+    const tenDigits = digitsOnly.length >= 10 ? digitsOnly.slice(-10) : digitsOnly;
+
+    if (!targetUserId || Number.isNaN(targetUserId) || !tenDigits) {
+        return res.status(400).json({
+            success: false,
+            error: 'Valid userId and phoneNumber are required.'
+        });
+    }
+
+    const dbClient = await pool.connect();
+    try {
+        if (actorUserId !== targetUserId) {
+            const linkCheck = await dbClient.query(
+                `SELECT permission_level
+                 FROM account_guardians
+                 WHERE guardian_user_id = $1
+                   AND dependent_user_id = $2
+                   AND is_active = true`,
+                [actorUserId, targetUserId]
+            );
+
+            if (linkCheck.rows.length === 0) {
+                return res.status(403).json({
+                    success: false,
+                    error: 'Not authorized to modify this protectee contact list.'
+                });
+            }
+        }
+
+        const deleted = await dbClient.query(
+            `DELETE FROM trusted_contacts
+             WHERE user_id = $1
+               AND RIGHT(REGEXP_REPLACE(COALESCE(phone_number, ''), '\\D', '', 'g'), 10) = $2
+             RETURNING id, name, phone_number`,
+            [targetUserId, tenDigits]
+        );
+
+        if (deleted.rowCount === 0) {
+            return res.status(404).json({
+                success: false,
+                error: 'Trusted contact not found.'
+            });
+        }
+
+        await logAuditEvent(dbClient, {
+            dependentUserId: targetUserId,
+            performedByUserId: actorUserId,
+            role: actorUserId === targetUserId ? 'protectee' : 'guardian',
+            actionType: 'DELETE_TRUSTED_CONTACT',
+            changes: {
+                deletedContacts: deleted.rows
+            }
+        });
+
+        return res.json({
+            success: true,
+            deletedCount: deleted.rowCount,
+            deleted: deleted.rows
+        });
+    } catch (err) {
+        console.error('Error deleting trusted contact:', err);
+        return res.status(500).json({
+            success: false,
+            error: 'Failed to delete trusted contact.'
+        });
+    } finally {
+        dbClient.release();
+    }
+});
+
+app.patch('/api/trusted-contacts/:contactId/primary', async (req, res) => {
+    const { contactId } = req.params;
+    const { userId, isPrimary, actorUserId } = req.body;
+    const targetUserId = parseInt(userId, 10);
+    const effectiveActorId = actorUserId || req.user?.id || targetUserId;
+
+    const dbClient = await pool.connect();
+    try {
+        const actor = await resolveActorRole(dbClient, targetUserId, effectiveActorId);
+
+        if (actor.role === 'co_guardian') {
+            await logAuditEvent(dbClient, {
+                dependentUserId: targetUserId,
+                performedByUserId: effectiveActorId,
+                role: actor.role,
+                actionType: 'DENIED_UPDATE_PRIMARY_GUARDIAN',
+                changes: { contactId, reason: 'Only primary guardian or account owner can change primary status' }
+            });
+            return res.status(403).json({
+                success: false,
+                error: 'Only the Primary Guardian or account owner can alter Primary status.'
+            });
+        }
+
+        const contactRes = await dbClient.query(
+            'SELECT phone_number FROM trusted_contacts WHERE id = $1 AND user_id = $2',
+            [contactId, targetUserId]
+        );
+
+        if (contactRes.rowCount === 0) {
+            return res.status(404).json({ success: false, error: 'Contact not found.' });
+        }
+
+        const phone = contactRes.rows[0].phone_number;
+        const guardianUserRes = await dbClient.query(
+            'SELECT id FROM users WHERE phone_number = $1 OR owner_phone = $1 LIMIT 1',
+            [phone]
+        );
+
+        if (guardianUserRes.rowCount > 0) {
+            const guardianUserId = guardianUserRes.rows[0].id;
+            if (isPrimary) {
+                await dbClient.query('UPDATE users SET primary_guardian_id = $1 WHERE id = $2', [guardianUserId, targetUserId]);
+                await dbClient.query(
+                    `UPDATE account_guardians SET permission_level = 'primary' WHERE dependent_user_id = $1 AND guardian_user_id = $2`,
+                    [targetUserId, guardianUserId]
+                );
+            }
+        }
+
+        await logAuditEvent(dbClient, {
+            dependentUserId: targetUserId,
+            performedByUserId: effectiveActorId,
+            role: actor.role,
+            actionType: 'UPDATE_PRIMARY_GUARDIAN',
+            changes: { contactId, isPrimary: Boolean(isPrimary) }
+        });
+
+        return res.json({ success: true, message: 'Primary guardian status updated.' });
+    } catch (err) {
+        console.error('Error updating primary status:', err);
+        return res.status(500).json({ success: false, error: 'Failed to update primary status.' });
+    } finally {
+        dbClient.release();
+    }
+});
+
+app.put('/api/trusted_contacts/:id', async (req, res) => {
+    const contactId = req.params.id;
+    const { name, phone_number, relationship, is_guardian, is_primary } = req.body;
+    let dbClient = null;
+
+    try {
+        dbClient = await pool.connect();
+
+        if (is_primary) {
+            const contactCheck = await dbClient.query('SELECT user_id FROM trusted_contacts WHERE id = $1', [contactId]);
+            if (contactCheck.rows.length > 0) {
+                const userId = contactCheck.rows[0].user_id;
+                await dbClient.query(
+                    'UPDATE trusted_contacts SET is_primary = false WHERE user_id = $1 AND id != $2',
+                    [userId, contactId]
+                );
+            }
+        }
+
+        const updateQuery = await dbClient.query(
+            `UPDATE trusted_contacts
+             SET name = COALESCE($1, name),
+                 phone_number = COALESCE($2, phone_number),
+                 relationship = COALESCE($3, relationship),
+                 is_guardian = COALESCE($4, is_guardian),
+                 is_primary = COALESCE($5, is_primary),
+                 updated_at = NOW()
+             WHERE id = $6
+             RETURNING *`,
+            [name, phone_number, relationship, is_guardian, is_primary, contactId]
+        );
+
+        if (updateQuery.rows.length === 0) {
+            return res.status(404).json({ error: 'Trusted contact not found' });
+        }
+
+        res.json({
+            success: true,
+            message: 'Contact updated successfully',
+            contact: updateQuery.rows[0]
+        });
+    } catch (err) {
+        console.error('[Update Trusted Contact Error]:', err);
+        res.status(500).json({ error: 'Failed to update contact' });
+    } finally {
+        if (dbClient) {
+            dbClient.release();
+        }
+    }
+});
+
 // ----------------------------------------------------
 // Asynchronous Caller Line-Type & Risk Evaluation
 // ----------------------------------------------------
@@ -1889,10 +2163,10 @@ app.post('/api/twilio/voice', async (req, res) => {
     const dbClient = await pool.connect();
     try {
         const userQuery = await dbClient.query(
-            `SELECT u.id AS user_id, 
-                    u.user_name, 
-                    u.owner_phone, 
-                    u.is_call_shield_enabled, 
+            `SELECT u.id AS user_id,
+                    u.user_name,
+                    u.owner_phone,
+                    u.is_call_shield_enabled,
                     u.message_name,
                     u.twilio_screening_number
              FROM users u
@@ -1981,7 +2255,7 @@ app.post('/api/twilio/voice', async (req, res) => {
 
         const twiml = new VoiceResponse();
 
-        // 1. IF CALL SHIELD IS DISABLED: Take a voicemail directly (Do NOT <Dial> owner_phone back)
+        // 1. IF CALL SHIELD IS DISABLED: Take a voicemail directly
         if (user.is_call_shield_enabled === false) {
             twiml.say('Call screening is paused. Please leave a message after the tone.');
             twiml.record({
@@ -2015,7 +2289,6 @@ app.post('/api/twilio/voice', async (req, res) => {
             );
 
             if (priorTrustedCall.rows.length > 0) {
-                // Second Call within 5 minutes -> Voicemail
                 await dbClient.query(
                     `UPDATE call_logs SET call_status = 'voicemail' WHERE call_sid = $1`,
                     [CallSid]
@@ -2029,7 +2302,6 @@ app.post('/api/twilio/voice', async (req, res) => {
                     transcribeCallback: '/api/twilio/voicemail-transcription'
                 });
             } else {
-                // First Call -> Dial owner_phone directly
                 await dbClient.query(
                     `UPDATE call_logs SET call_status = 'trusted_bridged' WHERE call_sid = $1`,
                     [CallSid]
@@ -2077,26 +2349,25 @@ app.post('/api/twilio/voice', async (req, res) => {
         });
 
         res.type('text/xml');
-        res.send(twiml.toString());
+        return res.send(twiml.toString());
     } catch (err) {
         console.error('[Twilio Webhook Error] Failed to log or process call:', err);
         const twiml = new VoiceResponse();
         twiml.say('An application error has occurred.');
         res.type('text/xml');
-        res.send(twiml.toString());
+        return res.send(twiml.toString());
     } finally {
         dbClient.release();
     }
 });
 
-// Gets to Twilio and the call is verified
 app.post('/api/twilio/verify-passcode', async (req, res) => {
     const { CallSid, Digits, SpeechResult, To } = req.body;
     const isTimeoutFallback = req.query.fallback === 'voicemail';
     const twiml = new VoiceResponse();
 
     let digitsInput = (Digits || '').trim();
-    let speechInput = (SpeechResult || '').toLowerCase().trim();
+    const speechInput = (SpeechResult || '').toLowerCase().trim();
 
     if (isTimeoutFallback || (digitsInput === '' && speechInput === '')) {
         digitsInput = '0000';
@@ -2197,11 +2468,11 @@ app.post('/api/twilio/verify-passcode', async (req, res) => {
     }
 
     res.type('text/xml');
-    res.send(twiml.toString());
+    return res.send(twiml.toString());
 });
 
 // ----------------------------------------------------
-// Voicemail & Transcription Handlers
+// Voicemail & Audio Streaming Handlers
 // ----------------------------------------------------
 app.post('/api/twilio/handle-voicemail', async (req, res) => {
     const { CallSid, RecordingUrl } = req.body;
@@ -2243,65 +2514,85 @@ app.post('/api/twilio/handle-voicemail', async (req, res) => {
     twiml.hangup();
 
     res.type('text/xml');
-    res.send(twiml.toString());
+    return res.send(twiml.toString());
 });
 
-app.post('/api/twilio/voicemail-transcription', async (req, res) => {
-    const { CallSid, TranscriptionText, TranscriptionStatus } = req.body;
-
-    if (TranscriptionStatus === 'completed' && TranscriptionText) {
-        console.log(`[Transcription Success] Call SID ${CallSid}: "${TranscriptionText}"`);
-
-        const dbClient = await pool.connect();
-        try {
-            await dbClient.query(
-                `UPDATE call_logs
-                 SET voicemail_text = $1
-                 WHERE call_sid = $2`,
-                [TranscriptionText, CallSid]
-            );
-        } catch (err) {
-            console.error('[Transcription Error] Failed to save transcript to database:', err);
-        } finally {
-            dbClient.release();
-        }
-    } else {
-        console.log(`[Transcription Status] Call SID ${CallSid} status: ${TranscriptionStatus}`);
+async function proxyTwilioAudio(rawUrl, req, res) {
+    let twilioUrl = String(rawUrl || '').trim();
+    if (!twilioUrl) {
+        return res.status(400).json({ error: 'Recording URL is required' });
     }
 
-    res.status(200).send('OK');
-});
+    if (!twilioUrl.endsWith('.mp3') && !twilioUrl.endsWith('.wav')) {
+        twilioUrl = `${twilioUrl}.mp3`;
+    }
+
+    const credentials = Buffer.from(
+        `${process.env.TWILIO_ACCOUNT_SID}:${process.env.TWILIO_AUTH_TOKEN}`
+    ).toString('base64');
+
+    const fetchHeaders = {
+        Authorization: `Basic ${credentials}`
+    };
+    if (req.headers.range) {
+        fetchHeaders.Range = req.headers.range;
+    }
+
+    const response = await fetch(twilioUrl, { headers: fetchHeaders });
+
+    if (!response.ok && response.status !== 206) {
+        console.error(`[Proxy Error] Twilio responded with status: ${response.status}`);
+        return res.status(response.status).send('Failed to fetch media from Twilio');
+    }
+
+    res.status(response.status);
+    res.setHeader('Content-Type', response.headers.get('content-type') || 'audio/mpeg');
+    res.setHeader('Accept-Ranges', 'bytes');
+
+    const contentLength = response.headers.get('content-length');
+    if (contentLength) res.setHeader('Content-Length', contentLength);
+
+    const contentRange = response.headers.get('content-range');
+    if (contentRange) res.setHeader('Content-Range', contentRange);
+
+    Readable.fromWeb(response.body).pipe(res);
+}
 
 app.get('/api/voicemail/stream', async (req, res) => {
     const { url } = req.query;
     if (!url) return res.status(400).send('Recording URL is required');
 
     try {
-        const credentials = Buffer.from(`${process.env.TWILIO_ACCOUNT_SID}:${process.env.TWILIO_AUTH_TOKEN}`).toString('base64');
-
-        const response = await fetch(url, {
-            headers: {
-                'Authorization': `Basic ${credentials}`
-            }
-        });
-
-        if (!response.ok) {
-            console.error(`[Proxy Error] Twilio responded with status: ${response.status}`);
-            return res.status(response.status).send('Failed to fetch media from Twilio');
-        }
-
-        res.setHeader('Content-Type', 'audio/mpeg');
-
-        const nodeStream = Readable.fromWeb(response.body);
-        nodeStream.pipe(res);
+        await proxyTwilioAudio(url, req, res);
     } catch (err) {
         console.error('Error streaming voicemail:', err);
         res.status(500).send('Error loading audio file');
     }
 });
 
+app.get('/api/voicemails/:callSid/audio', authenticateToken, async (req, res) => {
+    try {
+        const { callSid } = req.params;
+        const userId = req.user.id;
+
+        const result = await pool.query(
+            'SELECT voicemail_url FROM call_logs WHERE call_sid = $1 AND user_id = $2',
+            [callSid, userId]
+        );
+
+        if (result.rows.length === 0 || !result.rows[0].voicemail_url) {
+            return res.status(404).json({ error: 'Voicemail recording not found' });
+        }
+
+        await proxyTwilioAudio(result.rows[0].voicemail_url, req, res);
+    } catch (err) {
+        console.error('Voicemail audio proxy error:', err);
+        res.status(500).json({ error: 'Internal server error streaming voicemail' });
+    }
+});
+
 // ----------------------------------------------------
-// Call Logs Endpoint for Mobile Clients with Date Filtering
+// Call Logs & Audit Logs Endpoints
 // ----------------------------------------------------
 app.get('/api/call-logs/:userId', async (req, res) => {
     const { userId } = req.params;
@@ -2369,14 +2660,78 @@ app.get('/api/call-logs/:userId', async (req, res) => {
         query += ` ORDER BY cl.created_at DESC LIMIT 100`;
 
         const result = await pool.query(query, params);
-        return res.json({ success: true, callLogs: result.rows });
+
+        let formatter;
+        try {
+            formatter = new Intl.DateTimeFormat('en-US', {
+                timeZone,
+                month: 'short',
+                day: 'numeric',
+                year: 'numeric',
+                hour: 'numeric',
+                minute: '2-digit',
+                hour12: true,
+                timeZoneName: 'short'
+            });
+        } catch {
+            formatter = new Intl.DateTimeFormat('en-US', {
+                timeZone: 'America/Chicago',
+                month: 'short',
+                day: 'numeric',
+                year: 'numeric',
+                hour: 'numeric',
+                minute: '2-digit',
+                hour12: true,
+                timeZoneName: 'short'
+            });
+        }
+
+        const formattedLogs = result.rows.map((row) => ({
+            ...row,
+            formatted_time: row.created_at ? formatter.format(new Date(row.created_at)) : null
+        }));
+
+        return res.json({ success: true, callLogs: formattedLogs });
     } catch (err) {
         console.error('Error fetching call logs:', err);
         return res.status(500).json({ success: false, error: 'Server error fetching call logs.' });
     }
 });
 
-// Audit Logs
+app.get('/api/guardians/call-logs/:userId', async (req, res) => {
+    try {
+        const { userId } = req.params;
+        const query = `
+            SELECT id, caller_number, caller_name, call_type, risk_level, timestamp, audio_url, is_blocked
+            FROM call_logs
+            WHERE user_id = $1
+            ORDER BY timestamp DESC
+            LIMIT 50;
+        `;
+        const result = await pool.query(query, [userId]);
+        res.json({ success: true, logs: result.rows });
+    } catch (err) {
+        console.error('Error fetching call logs:', err);
+        res.status(500).json({ success: false, error: 'Internal server error' });
+    }
+});
+
+app.post('/api/guardians/call-logs', async (req, res) => {
+    try {
+        const { userId, callerNumber, callerName, callType, riskLevel, audioUrl, isBlocked } = req.body;
+        const query = `
+            INSERT INTO call_logs (user_id, caller_number, caller_name, call_type, risk_level, timestamp, audio_url, is_blocked)
+            VALUES ($1, $2, $3, $4, $5, NOW(), $6, $7)
+            RETURNING id, caller_number, risk_level, timestamp;
+        `;
+        const result = await pool.query(query, [userId, callerNumber, callerName, callType, riskLevel, audioUrl, isBlocked]);
+        res.json({ success: true, log: result.rows[0] });
+    } catch (err) {
+        console.error('Error saving call log:', err);
+        res.status(500).json({ success: false, error: 'Internal server error' });
+    }
+});
+
 app.get('/api/audit-logs/:dependentUserId', authenticateToken, async (req, res) => {
     const dependentUserId = parseInt(req.params.dependentUserId, 10);
     if (isNaN(dependentUserId)) {
@@ -2409,555 +2764,9 @@ app.get('/api/audit-logs/:dependentUserId', authenticateToken, async (req, res) 
     }
 });
 
-// auditLogger.js
-async function writeAuditLog(pool, {
-  dependentUserId,
-  performedByUserId = null,
-  performedByRole = "owner",
-  actionType,
-  changes = {}
-}) {
-  if (!dependentUserId || !actionType) return;
-
-  await pool.query(
-    `
-      INSERT INTO audit_logs (
-        dependent_user_id,
-        performed_by_user_id,
-        performed_by_role,
-        action_type,
-        changes_json
-      )
-      VALUES ($1, $2, $3, $4, $5)
-    `,
-    [
-      dependentUserId,
-      performedByUserId,
-      performedByRole,
-      actionType,
-      JSON.stringify(changes)
-    ]
-  );
-}
-
-module.exports = { writeAuditLog };
-
 // ----------------------------------------------------
-// Crons Schedule
+// Guardian Settings, Report Settings & Dynamic Menus
 // ----------------------------------------------------
-const { fetchAndStoreTwilioCalls } = require('./services/twilioStatsService');
-const { fetchAndStoreStrideStats } = require('./services/strideService');
-
-// 1. Hourly Guardian Daily Report Sweep (Runs at :00 every hour)
-cron.schedule('0 * * * *', async () => {
-    try {
-        const now = new Date();
-        const currentHourStr = String(now.getHours()).padStart(2, '0') + ':00';
-
-        console.log(`[Cron Job] Checking guardian report schedules matching hour: ${currentHourStr}`);
-
-        const guardiansQuery = `
-            SELECT
-                grs.owner_id,
-                grs.guardian_id,
-                grs.guardian_phone
-            FROM guardian_report_settings grs
-            JOIN users u ON grs.owner_id = u.id
-            WHERE u.is_active = true
-              AND grs.daily_report_enabled = true
-              AND grs.report_time LIKE $1
-        `;
-
-        const guardiansResult = await pool.query(guardiansQuery, [`${currentHourStr.split(':')[0]}:%`]);
-
-        for (const guardian of guardiansResult.rows) {
-            const { owner_id, guardian_phone } = guardian;
-
-            const summaryQuery = `
-                SELECT
-                    COUNT(*) AS total_calls,
-                    SUM(CASE WHEN risk_label LIKE '%VoIP%' OR risk_label LIKE '%High Risk%' THEN 1 ELSE 0 END) AS high_risk_count,
-                    SUM(CASE WHEN call_status = 'voicemail' THEN 1 ELSE 0 END) AS voicemail_count
-                FROM call_logs
-                WHERE user_id = $1
-                  AND created_at >= NOW() - INTERVAL '24 hours';
-            `;
-
-            const statsResult = await pool.query(summaryQuery, [owner_id]);
-            const stats = statsResult.rows[0];
-            const totalCalls = parseInt(stats.total_calls, 10) || 0;
-
-            if (totalCalls > 0) {
-                const reportMessage = `📊 Mobile Call Shield Daily Summary:\n` +
-                    `- Total Calls Intercepted: ${totalCalls}\n` +
-                    `- High-Risk / VoIP Calls: ${stats.high_risk_count}\n` +
-                    `- Voicemails Recorded: ${stats.voicemail_count}\n` +
-                    `Check your app for full details.`;
-
-                await sendGuardianSMS(guardian_phone, reportMessage);
-                console.log(`[Report Sent] To guardian phone ${guardian_phone} for owner ${owner_id}`);
-            }
-        }
-    } catch (err) {
-        console.error('[Cron Job Error] Failed to process guardian scheduled reports:', err);
-    }
-});
-
-// 2. Automated Safety Check-In Sweep (Runs every hour at :15)
-cron.schedule('15 * * * *', async () => {
-    try {
-        const now = new Date();
-        const currentHour = String(now.getHours()).padStart(2, '0');
-        console.log(`[Check-In Cron] Starting sweep at ${currentHour}:15`);
-
-        const checkInQuery = `
-            SELECT
-                pf.id AS portal_feature_id,
-                pf.child_id AS dependent_user_id,
-                u.user_name,
-                u.owner_phone,
-                u.pause_mode,
-                u.pause_until
-            FROM portal_features pf
-            JOIN users u ON pf.child_id = u.id
-            WHERE pf.feature_name ILIKE '%Safety Check-In%'
-              AND pf.is_enabled = true
-              AND u.is_active = true
-              AND (u.pause_until IS NULL OR u.pause_until <= NOW())
-        `;
-
-        const result = await pool.query(checkInQuery);
-        console.log(`[Check-In Cron] Matched ${result.rows.length} active check-in configuration(s).`);
-
-        for (const row of result.rows) {
-            try {
-                console.log(`[Check-In Cron] Evaluated dependent ID ${row.dependent_user_id} (${row.user_name})`);
-            } catch (perUserErr) {
-                console.error(`[Check-In Cron] Error processing dependent ID ${row.dependent_user_id}:`, perUserErr);
-            }
-        }
-    } catch (err) {
-        console.error('[Check-In Cron Error] Failed during scheduled sweep:', err);
-    }
-});
-
-// 3. Hourly Stride Stats Sync (Runs at :00 every hour)
-cron.schedule('0 * * * *', async () => {
-    console.log('🔄 [Cron Job] Running sync for stride_stat_data...');
-    try {
-        await fetchAndStoreStrideStats();
-        console.log('✅ [Cron Job] Stride stats sync complete.');
-    } catch (err) {
-        console.error('❌ [Cron Job Error] Failed to sync Stride stats:', err);
-    }
-});
-
-// 4. Midnight Twilio Stats Sync (Runs at 12:00 AM every day)
-cron.schedule('0 0 * * *', async () => {
-    console.log('🔄 [Cron Job] Running midnight sync for Twilio call stats...');
-    try {
-        await fetchAndStoreTwilioCalls(100);
-        console.log('✅ [Cron Job] Midnight Twilio stats sync complete.');
-    } catch (err) {
-        console.error('❌ [Cron Job Error] Failed to sync Twilio call stats:', err);
-    }
-});
-
-// ----------------------------------------------------
-// Endpoint to Upsert User Settings
-// ----------------------------------------------------
-app.post('/api/user/settings', async (req, res) => {
-    const { userId, reportTime, isCallShieldEnabled, messageName } = req.body;
-
-    if (!userId) {
-        return res.status(400).json({ success: false, error: 'User ID is required.' });
-    }
-
-    try {
-        const upsertQuery = `
-            INSERT INTO user_settings (user_id, report_time, is_call_shield_enabled, message_name, updated_at)
-            VALUES ($1, COALESCE($2, '20:00'), COALESCE($3, true), $4, NOW())
-            ON CONFLICT (user_id)
-            DO UPDATE SET
-                report_time = COALESCE(EXCLUDED.report_time, user_settings.report_time),
-                is_call_shield_enabled = COALESCE(EXCLUDED.is_call_shield_enabled, user_settings.is_call_shield_enabled),
-                message_name = COALESCE(EXCLUDED.message_name, user_settings.message_name),
-                updated_at = NOW();
-        `;
-
-        await pool.query(upsertQuery, [userId, reportTime, isCallShieldEnabled, messageName]);
-        res.json({ success: true, message: 'User settings updated successfully.' });
-    } catch (err) {
-        console.error('Error updating user settings:', err);
-        res.status(500).json({ success: false, error: 'Server error updating settings.' });
-    }
-});
-
-// ----------------------------------------------------
-// Regional Hub Inventory Endpoints
-// ----------------------------------------------------
-app.get('/api/admin/regional-hubs-stats', authenticateToken, async (req, res) => {
-    try {
-        const query = `
-            SELECT
-                h.id AS hub_id,
-                h.hub_code,
-                h.hub_name,
-                STRING_AGG(DISTINCT ac.area_code, ', ') AS area_codes,
-                COUNT(n.id) FILTER (WHERE n.user_id IS NULL OR n.status = 'unassigned')::integer AS unassigned_count,
-                COUNT(n.id)::integer AS total_count
-            FROM regional_hubs h
-            LEFT JOIN hub_area_codes ac ON h.id = ac.hub_id
-            LEFT JOIN twilio_numbers n ON h.id = n.hub_id AND n.is_active = true
-            WHERE h.is_active = true
-            GROUP BY h.id, h.hub_code, h.hub_name
-            ORDER BY h.id ASC;
-        `;
-        const result = await pool.query(query);
-        res.json({ success: true, hubs: result.rows });
-    } catch (err) {
-        console.error('❌ Error fetching regional hub stats:', err);
-        res.status(500).json({ success: false, error: err.message });
-    }
-});
-
-async function provisionHubNumber(req, res) {
-    try {
-        const { areaCode, hubId } = req.body;
-
-        const availableNumbers = await twilioClient.availablePhoneNumbers('US')
-            .local
-            .list({ areaCode: areaCode, limit: 1 });
-
-        if (!availableNumbers || availableNumbers.length === 0) {
-            return res.status(400).json({ error: "No available phone numbers found for this area code." });
-        }
-
-        const targetNumber = availableNumbers[0].phoneNumber;
-
-        const purchasedNumber = await twilioClient.incomingPhoneNumbers.create({
-            phoneNumber: targetNumber,
-            voiceUrl: 'https://mobilecallshield-backend.onrender.com/api/twilio/voice',
-            voiceMethod: 'POST',
-            statusCallback: 'https://mobilecallshield-backend.onrender.com/api/twilio/call-status',
-            statusCallbackMethod: 'POST'
-        });
-
-        await pool.query(
-            `INSERT INTO twilio_numbers (phone_number, twilio_sid, hub_id, user_id, status, is_active)
-             VALUES ($1, $2, $3, NULL, 'unassigned', true)`,
-            [purchasedNumber.phoneNumber, purchasedNumber.sid, hubId]
-        );
-
-        return res.status(200).json({
-            success: true,
-            phoneNumber: purchasedNumber.phoneNumber,
-            sid: purchasedNumber.sid,
-            message: "Number provisioned and webhooks configured successfully!"
-        });
-    } catch (error) {
-        console.error("Error provisioning Twilio number:", error);
-        return res.status(500).json({ error: error.message });
-    }
-}
-
-app.post('/api/admin/provision-hub-numbers', async (req, res) => {
-    let { hubId, count = 1 } = req.body;
-    count = parseInt(count, 10) || 1;
-
-    try {
-        const acQuery = `SELECT area_code FROM hub_area_codes WHERE hub_id = $1;`;
-        const acResult = await pool.query(acQuery, [hubId]);
-
-        if (acResult.rows.length === 0) {
-            return res.status(400).json({ success: false, error: 'No area codes configured for this hub.' });
-        }
-
-        const targetAreaCode = acResult.rows[0].area_code;
-        console.log(`🔍 Searching for ${count} numbers in area code ${targetAreaCode} for hub ID ${hubId}...`);
-
-        const availableNumbers = await twilioClient.availablePhoneNumbers('US')
-            .local
-            .list({ areaCode: targetAreaCode, limit: count });
-
-        if (availableNumbers.length === 0) {
-            return res.status(404).json({ success: false, error: `No Twilio numbers available in area code ${targetAreaCode}.` });
-        }
-
-        let addedCount = 0;
-        const newlyAdded = [];
-
-        for (const avail of availableNumbers) {
-            try {
-                const purchasedNumber = await twilioClient.incomingPhoneNumbers.create({
-                    phoneNumber: avail.phoneNumber,
-                    voiceUrl: 'https://mobilecallshield-backend.onrender.com/api/twilio/voice',
-                    voiceMethod: 'POST'
-                });
-
-                const insertQuery = `
-                    INSERT INTO twilio_numbers (phone_number, twilio_sid, hub_id, user_id, status, is_active)
-                    VALUES ($1, $2, $3, NULL, 'unassigned', true)
-                    RETURNING id, phone_number, hub_id, status;
-                `;
-                const dbResult = await pool.query(insertQuery, [purchasedNumber.phoneNumber, purchasedNumber.sid, hubId]);
-                newlyAdded.push(dbResult.rows[0]);
-                addedCount++;
-            } catch (purchaseErr) {
-                console.error(`⚠️ Failed to buy ${avail.phoneNumber}:`, purchaseErr.message);
-            }
-        }
-
-        res.json({
-            success: true,
-            message: `Successfully provisioned ${addedCount} numbers to hub!`,
-            numbers: newlyAdded
-        });
-    } catch (err) {
-        console.error('❌ Error provisioning hub numbers:', err);
-        res.status(500).json({ success: false, error: err.message });
-    }
-});
-
-// ----------------------------------------------------
-// Messaging
-// ----------------------------------------------------
-app.post('/api/webhook/sms', async (req, res) => {
-    try {
-        const { from, to, text } = req.body;
-        console.log(`📩 Incoming text from ${from} to ${to}: "${text}"`);
-
-        const spamKeywords = ['vote', 'elect', 'campaign', 'sale', 'offer', 'discount', 'deal expires'];
-        const isSpam = spamKeywords.some(keyword => text.toLowerCase().includes(keyword));
-
-        if (isSpam) {
-            console.log(`🛑 Blocked spam text from ${from}`);
-            return res.status(200).json({ status: 'blocked' });
-        }
-
-        res.status(200).json({ status: 'received' });
-    } catch (err) {
-        console.error('Error handling SMS webhook:', err);
-        res.status(500).json({ error: 'Server error' });
-    }
-});
-
-// ==========================================
-// Twilio Call Stats Services & Routes
-// ==========================================
-app.get('/api/twilio/stats', async (req, res) => {
-    const { phone } = req.query;
-    if (!phone) {
-        return res.status(400).json({ error: 'phone query parameter is required' });
-    }
-
-    try {
-        await fetchAndStoreTwilioCalls(50);
-        const stats = await getWeeklyStatsPerNumber(phone);
-        res.json({ phoneNumber: phone, weeklyStats: stats });
-    } catch (err) {
-        res.status(500).json({ error: 'Failed to retrieve stats' });
-    }
-});
-
-// ==========================================
-// Stride Call Stats Services & Routes
-// ==========================================
-app.get('/api/stride/stats', async (req, res) => {
-    try {
-        await fetchAndStoreStrideStats();
-        const stats = await getStrideStatsSummary();
-        res.json({ success: true, strideStats: stats });
-    } catch (err) {
-        res.status(500).json({ success: false, error: 'Failed to retrieve stride stats' });
-    }
-});
-
-// ==========================================
-// Guardian - Protected Dashboard & Settings
-// ==========================================
-app.get('/api/guardians/dependents/:guardianUserId', async (req, res) => {
-    const { guardianUserId } = req.params;
-    const parsedUserId = parseInt(guardianUserId, 10);
-
-    if (isNaN(parsedUserId)) {
-        return res.status(400).json({ success: false, error: 'Invalid user ID format' });
-    }
-
-    try {
-        const query = `
-            SELECT
-                u.id,
-                u.user_name AS name,
-                u.owner_phone AS phone_number,
-                COALESCE(u.is_call_shield_enabled, true) AS is_protected
-            FROM account_guardians ag
-            JOIN users u ON ag.dependent_user_id = u.id
-            WHERE ag.guardian_user_id = $1 AND ag.is_active = true
-        `;
-
-        const result = await pool.query(query, [parsedUserId]);
-
-        return res.json({
-            success: true,
-            dependents: result.rows || []
-        });
-    } catch (error) {
-        console.error('Error fetching protected dependents:', error);
-        return res.status(500).json({ success: false, error: error.message });
-    }
-});
-
-async function getGuardianSettings(userId) {
-    let res = await pool.query(
-        'SELECT * FROM guardian_settings WHERE user_id = $1',
-        [userId]
-    );
-
-    if (res.rows.length === 0) {
-        res = await pool.query(
-            `INSERT INTO guardian_settings
-                (user_id, threat_feed_enabled, remote_shield_enabled, emergency_actions_enabled, check_ins_enabled)
-             VALUES ($1, true, true, true, false)
-             RETURNING *`,
-            [userId]
-        );
-    }
-    return res.rows[0];
-}
-
-// 1. Add / Update Contact & Guardian Links
-app.post('/api/guardians/contacts', async (req, res) => {
-    const { userId, name, phone, relationship, isGuardian, isPrimary, actorUserId } = req.body;
-    const targetUserId = parseInt(userId, 10);
-    const effectiveActorId = actorUserId || req.user?.id || targetUserId;
-
-    if (!targetUserId || isNaN(targetUserId) || !name || !phone) {
-        return res.status(400).json({ success: false, error: 'User ID, name, and phone are required.' });
-    }
-
-    const dbClient = await pool.connect();
-    try {
-        const actor = await resolveActorRole(dbClient, targetUserId, effectiveActorId);
-
-        // Block co-guardians from adding new co-guardians or primary guardians
-        if (isGuardian && actor.role === 'co_guardian') {
-            await logAuditEvent(dbClient, {
-                dependentUserId: targetUserId,
-                performedByUserId: effectiveActorId,
-                role: actor.role,
-                actionType: 'DENIED_ADD_CO_GUARDIAN',
-                changes: { name, phone, reason: 'Only primary guardian or account owner can add guardians' }
-            });
-            return res.status(403).json({
-                success: false,
-                error: 'Only the Primary Guardian can assign additional guardians.'
-            });
-        }
-
-        const normalizedPhone = toE164(phone) || phone;
-
-        // Insert into trusted_contacts
-        const contactResult = await dbClient.query(
-            `INSERT INTO trusted_contacts (user_id, name, phone_number, relationship)
-             VALUES ($1, $2, $3, $4)
-             RETURNING id, name, phone_number, relationship`,
-            [targetUserId, name, normalizedPhone, relationship || 'Family']
-        );
-        const newContact = contactResult.rows[0];
-
-        let effectiveIsPrimary = Boolean(isPrimary);
-
-        // Link guardian if flagged and enforce that every guarded protectee has a primary guardian
-        if (isGuardian) {
-            const guardianUserRes = await dbClient.query(
-                `SELECT id FROM users WHERE phone_number = $1 OR owner_phone = $1 LIMIT 1`,
-                [normalizedPhone]
-            );
-            if (guardianUserRes.rowCount > 0) {
-                const guardianUserId = guardianUserRes.rows[0].id;
-
-                const existingPrimaryRes = await dbClient.query(
-                    `SELECT u.primary_guardian_id,
-                            EXISTS (
-                                SELECT 1
-                                FROM account_guardians ag
-                                WHERE ag.dependent_user_id = $1
-                                  AND ag.is_active = true
-                                  AND ag.permission_level = 'primary'
-                            ) AS has_primary_row
-                     FROM users u
-                     WHERE u.id = $1`,
-                    [targetUserId]
-                );
-
-                const hasExistingPrimary = Boolean(
-                    existingPrimaryRes.rows[0]?.primary_guardian_id ||
-                    existingPrimaryRes.rows[0]?.has_primary_row
-                );
-
-                effectiveIsPrimary = Boolean(isPrimary) || !hasExistingPrimary;
-                const permLevel = effectiveIsPrimary ? 'primary' : 'standard';
-
-                if (effectiveIsPrimary) {
-                    await dbClient.query(
-                        `UPDATE account_guardians
-                         SET permission_level = 'standard'
-                         WHERE dependent_user_id = $1
-                           AND guardian_user_id != $2
-                           AND permission_level = 'primary'`,
-                        [targetUserId, guardianUserId]
-                    );
-                }
-
-                await dbClient.query(
-                    `INSERT INTO account_guardians (dependent_user_id, guardian_user_id, permission_level, is_active)
-                     VALUES ($1, $2, $3, true)
-                     ON CONFLICT (dependent_user_id, guardian_user_id)
-                     DO UPDATE SET permission_level = EXCLUDED.permission_level, is_active = true`,
-                    [targetUserId, guardianUserId, permLevel]
-                );
-
-                if (effectiveIsPrimary) {
-                    await dbClient.query(
-                        `UPDATE users SET primary_guardian_id = $1 WHERE id = $2`,
-                        [guardianUserId, targetUserId]
-                    );
-                }
-            }
-        }
-
-        // Audit log contact/guardian creation
-        await logAuditEvent(dbClient, {
-            dependentUserId: targetUserId,
-            performedByUserId: effectiveActorId,
-            role: actor.role,
-            actionType: isGuardian ? 'ADD_CO_GUARDIAN' : 'ADD_TRUSTED_CONTACT',
-            changes: {
-                contactId: newContact.id,
-                name,
-                phone: normalizedPhone,
-                isGuardian: Boolean(isGuardian),
-                isPrimary: effectiveIsPrimary
-            }
-        });
-
-        return res.json({
-            success: true,
-            contact: {
-                ...newContact,
-                is_primary: effectiveIsPrimary
-            }
-        });
-    } catch (err) {
-        console.error('Error creating contact/guardian:', err);
-        return res.status(500).json({ success: false, error: 'Server error saving contact.' });
-    } finally {
-        dbClient.release();
-    }
-});
-
-// Get Contact & Guardian Links
 app.get('/api/guardians/settings/:userId', async (req, res) => {
     try {
         const userId = parseInt(req.params.userId, 10);
@@ -3025,40 +2834,6 @@ app.put('/api/guardians/settings/:userId', async (req, res) => {
     }
 });
 
-app.get('/api/guardians/call-logs/:userId', async (req, res) => {
-    try {
-        const { userId } = req.params;
-        const query = `
-            SELECT id, caller_number, caller_name, call_type, risk_level, timestamp, audio_url, is_blocked
-            FROM call_logs
-            WHERE user_id = $1
-            ORDER BY timestamp DESC
-            LIMIT 50;
-        `;
-        const result = await pool.query(query, [userId]);
-        res.json({ success: true, logs: result.rows });
-    } catch (err) {
-        console.error('Error fetching call logs:', err);
-        res.status(500).json({ success: false, error: 'Internal server error' });
-    }
-});
-
-app.post('/api/guardians/call-logs', async (req, res) => {
-    try {
-        const { userId, callerNumber, callerName, callType, riskLevel, audioUrl, isBlocked } = req.body;
-        const query = `
-            INSERT INTO call_logs (user_id, caller_number, caller_name, call_type, risk_level, timestamp, audio_url, is_blocked)
-            VALUES ($1, $2, $3, $4, $5, NOW(), $6, $7)
-            RETURNING id, caller_number, risk_level, timestamp;
-        `;
-        const result = await pool.query(query, [userId, callerNumber, callerName, callType, riskLevel, audioUrl, isBlocked]);
-        res.json({ success: true, log: result.rows[0] });
-    } catch (err) {
-        console.error('Error saving call log:', err);
-        res.status(500).json({ success: false, error: 'Internal server error' });
-    }
-});
-
 app.put('/api/guardians/report-settings', async (req, res) => {
     let { ownerId, guardianId, guardianPhone, guardianEmail, sendViaSms, sendViaEmail, reportTime } = req.body;
 
@@ -3069,7 +2844,7 @@ app.put('/api/guardians/report-settings', async (req, res) => {
             if (phoneMatch.rows.length > 0) {
                 guardianId = phoneMatch.rows[0].id;
             } else {
-                return res.status(400).json({ success: false, error: "Guardian ID does not exist in users table." });
+                return res.status(400).json({ success: false, error: 'Guardian ID does not exist in users table.' });
             }
         }
 
@@ -3092,14 +2867,11 @@ app.put('/api/guardians/report-settings', async (req, res) => {
 
         res.json({ success: true, settings: result.rows[0] });
     } catch (err) {
-        console.error("❌ Error updating guardian report settings:", err);
-        res.status(500).json({ success: false, error: "Failed to update report settings." });
+        console.error('❌ Error updating guardian report settings:', err);
+        res.status(500).json({ success: false, error: 'Failed to update report settings.' });
     }
 });
 
-// ==========================================
-// Dynamic Tables for app sections (Display and reporting)
-// ==========================================
 app.get('/api/system/menu-tree', async (req, res) => {
     try {
         const query = `
@@ -3212,86 +2984,171 @@ app.get('/api/dashboard/features/:id', async (req, res) => {
     }
 });
 
-// ==========================================
-// TEMPORARY QUIET / VACATION PAUSE ENDPOINTS
-// ==========================================
-function getNext8AmCentralDate(now = new Date()) {
-    const formatter = new Intl.DateTimeFormat('en-US', {
-        timeZone: 'America/Chicago',
-        year: 'numeric',
-        month: '2-digit',
-        day: '2-digit',
-        hour: '2-digit',
-        minute: '2-digit',
-        hour12: false
-    });
-
-    const parts = formatter.formatToParts(now).reduce((acc, p) => {
-        if (p.type !== 'literal') acc[p.type] = p.value;
-        return acc;
-    }, {});
-
-    let year = parseInt(parts.year, 10);
-    let month = parseInt(parts.month, 10);
-    let day = parseInt(parts.day, 10);
-    const currentHour = parseInt(parts.hour, 10);
-
-    if (currentHour >= 8) {
-        const advance = new Date(Date.UTC(year, month - 1, day + 1));
-        year = advance.getUTCFullYear();
-        month = advance.getUTCMonth() + 1;
-        day = advance.getUTCDate();
-    }
-
-    const probeUtc = new Date(Date.UTC(year, month - 1, day, 14, 0, 0));
-    const tzName = new Intl.DateTimeFormat('en-US', {
-        timeZone: 'America/Chicago',
-        timeZoneName: 'short'
-    }).formatToParts(probeUtc).find(p => p.type === 'timeZoneName')?.value;
-
-    const offset = tzName === 'CDT' ? '-05:00' : '-06:00';
-    const mm = String(month).padStart(2, '0');
-    const dd = String(day).padStart(2, '0');
-
-    return new Date(`${year}-${mm}-${dd}T08:00:00${offset}`);
-}
-
-app.get('/api/user/pause-status/:userId', async (req, res) => {
-    const parsedUserId = parseInt(req.params.userId, 10);
-
-    if (isNaN(parsedUserId)) {
-        return res.status(400).json({ success: false, error: 'Invalid userId' });
-    }
-
+// ----------------------------------------------------
+// Messaging & Stats Routes
+// ----------------------------------------------------
+app.post('/api/webhook/sms', async (req, res) => {
     try {
-        const result = await pool.query(
-            `SELECT pause_mode, pause_until FROM users WHERE id = $1`,
-            [parsedUserId]
-        );
+        const { from, to, text } = req.body;
+        console.log(`📩 Incoming text from ${from} to ${to}: "${text}"`);
 
-        if (result.rowCount === 0) {
-            return res.status(404).json({ success: false, error: 'User not found' });
+        const spamKeywords = ['vote', 'elect', 'campaign', 'sale', 'offer', 'discount', 'deal expires'];
+        const isSpam = spamKeywords.some((keyword) => String(text || '').toLowerCase().includes(keyword));
+
+        if (isSpam) {
+            console.log(`🛑 Blocked spam text from ${from}`);
+            return res.status(200).json({ status: 'blocked' });
         }
 
-        const row = result.rows[0];
-        const now = new Date();
-        const isPaused = row.pause_until && new Date(row.pause_until) > now;
-
-        return res.json({
-            success: true,
-            isPaused: Boolean(isPaused),
-            pauseMode: isPaused ? row.pause_mode : null,
-            pauseUntil: isPaused ? row.pause_until : null
-        });
-    } catch (error) {
-        console.error('Error getting pause status:', error);
-        return res.status(500).json({ success: false, error: error.message });
+        res.status(200).json({ status: 'received' });
+    } catch (err) {
+        console.error('Error handling SMS webhook:', err);
+        res.status(500).json({ error: 'Server error' });
     }
 });
 
-// ==========================================
+app.get('/api/twilio/stats', async (req, res) => {
+    const { phone } = req.query;
+    if (!phone) {
+        return res.status(400).json({ error: 'phone query parameter is required' });
+    }
+
+    try {
+        await fetchAndStoreTwilioCalls(50);
+        const stats = await getWeeklyStatsPerNumber(phone);
+        res.json({ phoneNumber: phone, weeklyStats: stats });
+    } catch (err) {
+        res.status(500).json({ error: 'Failed to retrieve stats' });
+    }
+});
+
+app.get('/api/stride/stats', async (req, res) => {
+    try {
+        await fetchAndStoreStrideStats();
+        const stats = await getStrideStatsSummary();
+        res.json({ success: true, strideStats: stats });
+    } catch (err) {
+        res.status(500).json({ success: false, error: 'Failed to retrieve stride stats' });
+    }
+});
+
+// ----------------------------------------------------
+// Crons Schedule
+// ----------------------------------------------------
+cron.schedule('0 * * * *', async () => {
+    try {
+        const now = new Date();
+        const currentHourStr = String(now.getHours()).padStart(2, '0') + ':00';
+
+        console.log(`[Cron Job] Checking guardian report schedules matching hour: ${currentHourStr}`);
+
+        const guardiansQuery = `
+            SELECT
+                grs.owner_id,
+                grs.guardian_id,
+                grs.guardian_phone
+            FROM guardian_report_settings grs
+            JOIN users u ON grs.owner_id = u.id
+            WHERE u.is_active = true
+              AND grs.daily_report_enabled = true
+              AND grs.report_time LIKE $1
+        `;
+
+        const guardiansResult = await pool.query(guardiansQuery, [`${currentHourStr.split(':')[0]}:%`]);
+
+        for (const guardian of guardiansResult.rows) {
+            const { owner_id, guardian_phone } = guardian;
+
+            const summaryQuery = `
+                SELECT
+                    COUNT(*) AS total_calls,
+                    SUM(CASE WHEN risk_label LIKE '%VoIP%' OR risk_label LIKE '%High Risk%' THEN 1 ELSE 0 END) AS high_risk_count,
+                    SUM(CASE WHEN call_status = 'voicemail' THEN 1 ELSE 0 END) AS voicemail_count
+                FROM call_logs
+                WHERE user_id = $1
+                  AND created_at >= NOW() - INTERVAL '24 hours';
+            `;
+
+            const statsResult = await pool.query(summaryQuery, [owner_id]);
+            const stats = statsResult.rows[0];
+            const totalCalls = parseInt(stats.total_calls, 10) || 0;
+
+            if (totalCalls > 0) {
+                const reportMessage = `📊 Mobile Call Shield Daily Summary:\n` +
+                    `- Total Calls Intercepted: ${totalCalls}\n` +
+                    `- High-Risk / VoIP Calls: ${stats.high_risk_count}\n` +
+                    `- Voicemails Recorded: ${stats.voicemail_count}\n` +
+                    `Check your app for full details.`;
+
+                await sendGuardianSMS(guardian_phone, reportMessage);
+                console.log(`[Report Sent] To guardian phone ${guardian_phone} for owner ${owner_id}`);
+            }
+        }
+    } catch (err) {
+        console.error('[Cron Job Error] Failed to process guardian scheduled reports:', err);
+    }
+});
+
+cron.schedule('15 * * * *', async () => {
+    try {
+        const now = new Date();
+        const currentHour = String(now.getHours()).padStart(2, '0');
+        console.log(`[Check-In Cron] Starting sweep at ${currentHour}:15`);
+
+        const checkInQuery = `
+            SELECT
+                pf.id AS portal_feature_id,
+                pf.child_id AS dependent_user_id,
+                u.user_name,
+                u.owner_phone,
+                u.pause_mode,
+                u.pause_until
+            FROM portal_features pf
+            JOIN users u ON pf.child_id = u.id
+            WHERE pf.feature_name ILIKE '%Safety Check-In%'
+              AND pf.is_enabled = true
+              AND u.is_active = true
+              AND (u.pause_until IS NULL OR u.pause_until <= NOW())
+        `;
+
+        const result = await pool.query(checkInQuery);
+        console.log(`[Check-In Cron] Matched ${result.rows.length} active check-in configuration(s).`);
+
+        for (const row of result.rows) {
+            try {
+                console.log(`[Check-In Cron] Evaluated dependent ID ${row.dependent_user_id} (${row.user_name})`);
+            } catch (perUserErr) {
+                console.error(`[Check-In Cron] Error processing dependent ID ${row.dependent_user_id}:`, perUserErr);
+            }
+        }
+    } catch (err) {
+        console.error('[Check-In Cron Error] Failed during scheduled sweep:', err);
+    }
+});
+
+cron.schedule('0 * * * *', async () => {
+    console.log('🔄 [Cron Job] Running sync for stride_stat_data...');
+    try {
+        await fetchAndStoreStrideStats();
+        console.log('✅ [Cron Job] Stride stats sync complete.');
+    } catch (err) {
+        console.error('❌ [Cron Job Error] Failed to sync Stride stats:', err);
+    }
+});
+
+cron.schedule('0 0 * * *', async () => {
+    console.log('🔄 [Cron Job] Running midnight sync for Twilio call stats...');
+    try {
+        await fetchAndStoreTwilioCalls(100);
+        console.log('✅ [Cron Job] Midnight Twilio stats sync complete.');
+    } catch (err) {
+        console.error('❌ [Cron Job Error] Failed to sync Twilio call stats:', err);
+    }
+});
+
+// ----------------------------------------------------
 // Server Start
-// ==========================================
+// ----------------------------------------------------
 app.listen(PORT, '0.0.0.0', () => {
     console.log(`🚀 Mobile Call Shield server running on port ${PORT}`);
 });
