@@ -1585,8 +1585,8 @@ app.put('/api/trusted_contacts/:id', async (req, res) => {
     }
 });
 
-app.put('/api/user/update-pin', async (req, res) => {
-    const { userId, newPin, pin, actorUserId } = req.body;
+app.put(['/api/user/update-pin', '/api/user/update-owner-pin'], async (req, res) => {
+    const { userId, currentPin, newPin, pin, actorUserId } = req.body;
     const targetUserId = parseInt(userId || req.user?.id, 10);
     const effectiveActorId = parseInt(actorUserId || req.user?.id || targetUserId, 10);
     const pinToSave = newPin || pin;
@@ -1615,14 +1615,30 @@ app.put('/api/user/update-pin', async (req, res) => {
             });
         }
 
+        const userCheck = await dbClient.query(
+            'SELECT id, pin, guardian_code FROM users WHERE id = $1',
+            [targetUserId]
+        );
+
+        if (userCheck.rows.length === 0) {
+            return res.status(404).json({ success: false, error: 'User not found.' });
+        }
+
+        // Verify currentPin whenever it is sent (such as from ChangeOwnerPinView)
+        if (currentPin !== undefined && currentPin !== null) {
+            const savedPin = String(userCheck.rows[0].pin || userCheck.rows[0].guardian_code || '1234').trim();
+            if (String(currentPin).trim() !== savedPin) {
+                return res.status(401).json({
+                    success: false,
+                    error: 'Current Owner PIN is incorrect.'
+                });
+            }
+        }
+
         const result = await dbClient.query(
             'UPDATE users SET pin = $1 WHERE id = $2 RETURNING id, pin',
             [String(pinToSave).trim(), targetUserId]
         );
-
-        if (result.rows.length === 0) {
-            return res.status(404).json({ success: false, error: 'User not found.' });
-        }
 
         await logAuditEvent(dbClient, {
             dependentUserId: targetUserId,
