@@ -2661,34 +2661,40 @@ app.get('/api/call-logs/:userId', async (req, res) => {
 
         const result = await pool.query(query, params);
 
-        let formatter;
-        try {
-            formatter = new Intl.DateTimeFormat('en-US', {
-                timeZone,
-                month: 'short',
-                day: 'numeric',
+        const formatTimestamp = (dateValue, tz) => {
+            if (!dateValue) return null;
+            const dateObj = new Date(dateValue);
+            if (isNaN(dateObj.getTime())) return null;
+
+            const baseOptions = {
+                month: '2-digit',
+                day: '2-digit',
                 year: 'numeric',
                 hour: 'numeric',
                 minute: '2-digit',
                 hour12: true,
                 timeZoneName: 'short'
-            });
-        } catch {
-            formatter = new Intl.DateTimeFormat('en-US', {
-                timeZone: 'America/Chicago',
-                month: 'short',
-                day: 'numeric',
-                year: 'numeric',
-                hour: 'numeric',
-                minute: '2-digit',
-                hour12: true,
-                timeZoneName: 'short'
-            });
-        }
+            };
+
+            let dtf;
+            try {
+                dtf = new Intl.DateTimeFormat('en-US', { ...baseOptions, timeZone: tz });
+            } catch {
+                dtf = new Intl.DateTimeFormat('en-US', { ...baseOptions, timeZone: 'America/Chicago' });
+            }
+
+            const parts = dtf.formatToParts(dateObj).reduce((acc, p) => {
+                if (p.type !== 'literal') acc[p.type] = p.value;
+                return acc;
+            }, {});
+
+            const tzSuffix = parts.timeZoneName ? ` ${parts.timeZoneName}` : '';
+            return `${parts.month}-${parts.day}-${parts.year} ${parts.hour}:${parts.minute} ${parts.dayPeriod}${tzSuffix}`;
+        };
 
         const formattedLogs = result.rows.map((row) => ({
             ...row,
-            formatted_time: row.created_at ? formatter.format(new Date(row.created_at)) : null
+            formatted_time: formatTimestamp(row.created_at, timeZone)
         }));
 
         return res.json({ success: true, callLogs: formattedLogs });
@@ -2697,7 +2703,6 @@ app.get('/api/call-logs/:userId', async (req, res) => {
         return res.status(500).json({ success: false, error: 'Server error fetching call logs.' });
     }
 });
-
 app.get('/api/guardians/call-logs/:userId', async (req, res) => {
     try {
         const { userId } = req.params;
