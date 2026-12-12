@@ -509,7 +509,8 @@ app.post('/api/auth/register', authLimiter, async (req, res) => {
         messageName,
         securityQuestion,
         securityAnswer,
-        accountType
+        accountType,
+        timeZone
     } = req.body;
 
     if (!password || !email || !pin || !accountType) {
@@ -562,6 +563,8 @@ app.post('/api/auth/register', authLimiter, async (req, res) => {
             ? securityAnswer.trim().toLowerCase()
             : 'fluffy';
 
+        const resolvedTimeZone = isValidTimeZone(timeZone) ? timeZone.trim() : 'America/Chicago';
+
         const trialEnd = new Date();
         trialEnd.setDate(trialEnd.getDate() + 14);
 
@@ -569,11 +572,11 @@ app.post('/api/auth/register', authLimiter, async (req, res) => {
             `INSERT INTO users (
                 user_name, owner_phone, email, password, pin, passcode,
                 message_name, security_question, security_answer,
-                subscription_status, trial_ends_at, created_at
+                time_zone, subscription_status, trial_ends_at, created_at
              )
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'trialing', $10, NOW())
-             RETURNING id, user_name, owner_phone, email, passcode, message_name, security_question, subscription_status`,
-            [name || email, realPhone, email, passwordHash, pin, userPasscode, sanitizedMessageName, finalQuestion, finalAnswer, trialEnd]
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'trialing', $11, NOW())
+             RETURNING id, user_name, owner_phone, email, passcode, message_name, security_question, time_zone, subscription_status`,
+            [name || email, realPhone, email, passwordHash, pin, userPasscode, sanitizedMessageName, finalQuestion, finalAnswer, resolvedTimeZone, trialEnd]
         );
 
         const newUserId = newUser.rows[0].id;
@@ -632,7 +635,8 @@ app.post('/api/auth/register', authLimiter, async (req, res) => {
             actionType: 'ACCOUNT_REGISTERED',
             changes: {
                 accountType: normalizedAccountType,
-                assignedTwilioNumber: assignedPhoneNumber
+                assignedTwilioNumber: assignedPhoneNumber,
+                timeZone: newUser.rows[0].time_zone
             }
         });
 
@@ -653,6 +657,7 @@ app.post('/api/auth/register', authLimiter, async (req, res) => {
                 passcode: newUser.rows[0].passcode,
                 messageName: newUser.rows[0].message_name,
                 securityQuestion: newUser.rows[0].security_question,
+                timeZone: newUser.rows[0].time_zone,
                 subscriptionStatus: newUser.rows[0].subscription_status
             }
         });
@@ -666,7 +671,7 @@ app.post('/api/auth/register', authLimiter, async (req, res) => {
 });
 
 app.post('/api/auth/login', authLimiter, async (req, res) => {
-    const { email, password } = req.body;
+    const { email, password, timeZone } = req.body;
     try {
         const result = await pool.query(`
             SELECT u.*, tn.phone_number as twilio_screening_number
@@ -687,6 +692,15 @@ app.post('/api/auth/login', authLimiter, async (req, res) => {
             return res.status(401).json({ error: 'Invalid credentials: Password incorrect.' });
         }
 
+        let activeTimeZone = isValidTimeZone(user.time_zone) ? user.time_zone.trim() : 'America/Chicago';
+        if (isValidTimeZone(timeZone)) {
+            const incomingTz = timeZone.trim();
+            if (incomingTz !== activeTimeZone) {
+                await pool.query('UPDATE users SET time_zone = $1 WHERE id = $2', [incomingTz, user.id]);
+            }
+            activeTimeZone = incomingTz;
+        }
+
         res.status(200).json({
             success: true,
             message: 'Login successful!',
@@ -698,6 +712,7 @@ app.post('/api/auth/login', authLimiter, async (req, res) => {
                 email: user.email,
                 carrierName: user.carrier_name,
                 twilioNumber: user.twilio_screening_number,
+                timeZone: activeTimeZone,
                 subscriptionStatus: user.subscription_status || 'trialing',
                 isAdmin: user.is_admin || false
             }
