@@ -1736,6 +1736,91 @@ app.post('/api/settings/update-passcode', async (req, res) => {
     }
 });
 
+app.post('/api/user/update-message-name', async (req, res) => {
+    const { userId, pin, messageName, actorUserId } = req.body;
+    const targetUserId = parseInt(userId || req.user?.id, 10);
+    const effectiveActorId = parseInt(actorUserId || req.user?.id || targetUserId, 10);
+
+    if (!targetUserId || isNaN(targetUserId) || !pin || messageName === undefined || messageName === null) {
+        return res.status(400).json({
+            success: false,
+            error: 'User ID, current Owner PIN, and messageName are required.'
+        });
+    }
+
+    const dbClient = await pool.connect();
+    try {
+        const actor = await resolveActorRole(dbClient, targetUserId, effectiveActorId);
+        const isOwnAccount = effectiveActorId === targetUserId;
+        const canUpdate = isOwnAccount || actor.isPrimary;
+
+        if (!canUpdate) {
+            await logAuditEvent(dbClient, {
+                dependentUserId: targetUserId,
+                performedByUserId: effectiveActorId,
+                role: actor.role,
+                actionType: 'DENIED_UPDATE_MESSAGE_NAME',
+                changes: { reason: 'Only account owner or primary guardian can update greeting name' }
+            });
+            return res.status(403).json({
+                success: false,
+                error: 'Only the account owner or Primary Guardian can update the greeting name.'
+            });
+        }
+
+        const userCheck = await dbClient.query(
+            'SELECT id, pin, guardian_code FROM users WHERE id = $1',
+            [targetUserId]
+        );
+
+        if (userCheck.rows.length === 0) {
+            return res.status(404).json({ success: false, error: 'User not found.' });
+        }
+
+        const savedPin = String(userCheck.rows[0].pin || userCheck.rows[0].guardian_code || '1234').trim();
+        if (String(pin).trim() !== savedPin) {
+            return res.status(401).json({
+                success: false,
+                error: 'Current Owner PIN is incorrect.'
+            });
+        }
+
+        let sanitizedName = null;
+        try {
+            sanitizedName = sanitizeAndValidateMessageName(messageName);
+        } catch (validationErr) {
+            return res.status(400).json({
+                success: false,
+                error: validationErr.message
+            });
+        }
+
+        const result = await dbClient.query(
+            'UPDATE users SET message_name = $1 WHERE id = $2 RETURNING id, message_name',
+            [sanitizedName, targetUserId]
+        );
+
+        await logAuditEvent(dbClient, {
+            dependentUserId: targetUserId,
+            performedByUserId: effectiveActorId,
+            role: isOwnAccount ? 'protectee' : actor.role,
+            actionType: 'UPDATE_MESSAGE_NAME',
+            changes: { messageName: sanitizedName, isOwnAccount }
+        });
+
+        res.json({
+            success: true,
+            message: 'Greeting name updated successfully!',
+            messageName: result.rows[0].message_name
+        });
+    } catch (err) {
+        console.error('Error updating message name:', err);
+        res.status(500).json({ success: false, error: 'Server error updating greeting name.' });
+    } finally {
+        dbClient.release();
+    }
+});
+
 // ----------------------------------------------------
 // Asynchronous Caller Line-Type & Risk Evaluation
 // ----------------------------------------------------
