@@ -153,6 +153,32 @@ function sanitizeAndValidateMessageName(nameInput) {
     return cleanName;
 }
 
+function isValidTimeZone(tz) {
+    if (!tz || typeof tz !== 'string') return false;
+    try {
+        Intl.DateTimeFormat('en-US', { timeZone: tz.trim() });
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+function getTimeZoneLabel(dateObj, tz) {
+    try {
+        const shortName = new Intl.DateTimeFormat('en-US', {
+            timeZone: tz,
+            timeZoneName: 'short'
+        })
+            .formatToParts(dateObj)
+            .find((p) => p.type === 'timeZoneName')?.value;
+
+        if (shortName) return `${tz} (${shortName})`;
+    } catch {
+        // Fallback below
+    }
+    return tz;
+}
+
 async function resolveActorRole(dbClient, dependentUserId, actorUserId) {
     const parsedDependentId = parseInt(dependentUserId, 10);
     const parsedActorId = parseInt(actorUserId, 10);
@@ -2596,7 +2622,7 @@ app.get('/api/voicemails/:callSid/audio', authenticateToken, async (req, res) =>
 // ----------------------------------------------------
 app.get('/api/call-logs/:userId', async (req, res) => {
     const { userId } = req.params;
-    const { userIds, range, startDate, endDate, timeZone = 'America/Chicago' } = req.query;
+    const { userIds, range, startDate, endDate, timeZone } = req.query;
 
     const primaryUserId = parseInt(userId, 10);
     if (!primaryUserId || isNaN(primaryUserId)) {
@@ -2615,6 +2641,25 @@ app.get('/api/call-logs/:userId', async (req, res) => {
     }
 
     try {
+        const userTzRes = await pool.query(
+            'SELECT time_zone FROM users WHERE id = $1 LIMIT 1',
+            [primaryUserId]
+        );
+        const savedUserTimeZone = userTzRes.rows[0]?.time_zone;
+
+        let activeTimeZone = 'America/Chicago';
+        if (isValidTimeZone(timeZone)) {
+            activeTimeZone = timeZone.trim();
+            if (savedUserTimeZone !== activeTimeZone) {
+                await pool.query(
+                    'UPDATE users SET time_zone = $1 WHERE id = $2',
+                    [activeTimeZone, primaryUserId]
+                );
+            }
+        } else if (isValidTimeZone(savedUserTimeZone)) {
+            activeTimeZone = savedUserTimeZone.trim();
+        }
+
         let query = `
             SELECT cl.call_sid,
                    cl.user_id,
@@ -2642,7 +2687,7 @@ app.get('/api/call-logs/:userId', async (req, res) => {
                 AND cl.created_at >= ((NOW() AT TIME ZONE $${paramIndex})::date::timestamp AT TIME ZONE $${paramIndex})
                 AND cl.created_at < (((NOW() AT TIME ZONE $${paramIndex})::date + INTERVAL '1 day')::timestamp AT TIME ZONE $${paramIndex})
             `;
-            params.push(timeZone);
+            params.push(activeTimeZone);
             paramIndex += 1;
         } else if (range === '7d') {
             query += ` AND cl.created_at >= NOW() - INTERVAL '7 days'`;
@@ -2653,7 +2698,7 @@ app.get('/api/call-logs/:userId', async (req, res) => {
                 AND cl.created_at >= ($${paramIndex}::date::timestamp AT TIME ZONE $${paramIndex + 2})
                 AND cl.created_at < (($${paramIndex + 1}::date + INTERVAL '1 day')::timestamp AT TIME ZONE $${paramIndex + 2})
             `;
-            params.push(startDate, endDate, timeZone);
+            params.push(startDate, endDate, activeTimeZone);
             paramIndex += 3;
         }
 
@@ -2694,15 +2739,21 @@ app.get('/api/call-logs/:userId', async (req, res) => {
 
         const formattedLogs = result.rows.map((row) => ({
             ...row,
-            formatted_time: formatTimestamp(row.created_at, timeZone)
+            formatted_time: formatTimestamp(row.created_at, activeTimeZone)
         }));
 
-        return res.json({ success: true, callLogs: formattedLogs });
+        return res.json({
+            success: true,
+            timeZone: activeTimeZone,
+            timeZoneLabel: getTimeZoneLabel(new Date(), activeTimeZone),
+            callLogs: formattedLogs
+        });
     } catch (err) {
         console.error('Error fetching call logs:', err);
         return res.status(500).json({ success: false, error: 'Server error fetching call logs.' });
     }
 });
+
 app.get('/api/guardians/call-logs/:userId', async (req, res) => {
     try {
         const { userId } = req.params;
