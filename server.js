@@ -14,8 +14,8 @@ const { profanity } = require('@2toad/profanity');
 const cron = require('node-cron');
 const { Readable } = require('stream');
 
-const { fetchAndStoreTwilioCalls } = require('./services/twilioStatsService');
-const { fetchAndStoreStrideStats } = require('./services/strideService');
+const { fetchAndStoreTwilioCalls, getWeeklyStatsPerNumber } = require('./services/twilioStatsService');
+const { fetchAndStoreStrideStats, getStrideStatsSummary } = require('./services/strideService');
 
 // 1. Initialize Express FIRST
 const app = express();
@@ -234,6 +234,27 @@ async function resolveActorRole(dbClient, dependentUserId, actorUserId) {
         isPrimary: false,
         isGuardian: false
     };
+}
+
+async function canManageTrustedContacts(dbClient, actorUserId, targetUserId, { requirePrimaryForProtectee = true } = {}) {
+    const parsedActor = parseInt(actorUserId, 10);
+    const parsedTarget = parseInt(targetUserId, 10);
+    if (isNaN(parsedActor) || isNaN(parsedTarget)) return false;
+    if (parsedActor === parsedTarget) return true;
+
+    const permRes = await dbClient.query(
+        `SELECT permission_level
+         FROM public.account_guardians
+         WHERE guardian_user_id = $1
+           AND dependent_user_id = $2
+           AND is_active = true
+         LIMIT 1`,
+        [parsedActor, parsedTarget]
+    );
+
+    if (permRes.rowCount === 0) return false;
+    if (!requirePrimaryForProtectee) return true;
+    return String(permRes.rows[0].permission_level || '').toLowerCase() === 'primary';
 }
 
 async function logAuditEvent(dbClient, { dependentUserId, performedByUserId, role, actionType, changes }) {
@@ -1652,6 +1673,151 @@ app.get('/api/trusted-contacts/:targetUserId', async (req, res) => {
     }
 });
 
+app.post('/api/trusted-contacts', async (req, res) => {
+    const targetUserId = parseInt(req.body.userId || req.body.user_id, 10);
+    const actorUserId = parseInt(req.body.actorUserId || req.user?.id || targetUserId, 10);
+    const name = String(req.body.name || '').trim();
+    const rawPhone = String(req.body.phoneNumber || req.body.phone_number || '').trim();
+    const normalizedPhone = toE164(rawPhone) || rawPhone.replace(/\D/g, '');
+    const isGuardianFlag = Boolean(req.body.isGuardian ?? req.body.is_guardian ?? false);
+
+    if (isNaN(targetUserId) || !name || !normalizedPhone) {
+        return res.status(400).json({
+            success: false,
+            error: 'userId, name, and phoneNumber are required.'
+        });
+    }
+
+    const dbClient = await pool.connect();
+    try {
+        const actor = await resolveActorRole(dbClient, targetUserId, actorUserId);
+        const allowed = await canManageTrustedContacts(dbClient, actorUserId, targetUserId, {
+            requirePrimaryForProtectee: true
+        });
+
+        if (!allowed) {
+            await logAuditEvent(dbClient, {
+                dependentUserId: targetUserId,
+                performedByUserId: actorUserId,
+                role: actor.role,
+                actionType: 'DENIED_ADD_TRUSTED_CONTACT',
+                changes: { name, phone: normalizedPhone }
+            });
+            return res.status(403).json({
+                success: false,
+                error: 'Not authorized to add trusted contacts for this account.'
+            });
+        }
+
+        if (isGuardianFlag) {
+            const selfCheck = await dbClient.query(
+                `SELECT id FROM users
+                 WHERE id = $1
+                   AND (owner_phone = $2 OR phone_number = $2)`,
+                [targetUserId, normalizedPhone]
+            );
+            if (selfCheck.rowCount > 0) {
+                return res.status(400).json({
+                    success: false,
+                    error: 'A user cannot be assigned as their own guardian.'
+                });
+            }
+        }
+
+        const insertRes = await dbClient.query(
+            `INSERT INTO trusted_contacts (user_id, name, phone_number, relationship, is_guardian, is_primary, updated_at)
+             VALUES ($1, $2, $3, $4, $5, $6, NOW())
+             ON CONFLICT (user_id, phone_number)
+             DO UPDATE SET
+                name = EXCLUDED.name,
+                is_guardian = EXCLUDED.is_guardian OR trusted_contacts.is_guardian,
+                updated_at = NOW()
+             RETURNING id, user_id, name, phone_number, relationship, is_guardian, is_primary`,
+            [
+                targetUserId,
+                name,
+                normalizedPhone,
+                req.body.relationship?.trim() || 'Family',
+                isGuardianFlag,
+                Boolean(req.body.isPrimary ?? req.body.is_primary ?? false)
+            ]
+        );
+
+        await logAuditEvent(dbClient, {
+            dependentUserId: targetUserId,
+            performedByUserId: actorUserId,
+            role: actor.role,
+            actionType: 'ADD_TRUSTED_CONTACT',
+            changes: { contactId: insertRes.rows[0].id, name, phone: normalizedPhone }
+        });
+
+        return res.status(201).json({
+            success: true,
+            contact: insertRes.rows[0]
+        });
+    } catch (err) {
+        console.error('Error in POST /api/trusted-contacts:', err);
+        return res.status(500).json({ success: false, error: 'Failed to save trusted contact.' });
+    } finally {
+        dbClient.release();
+    }
+});
+
+app.delete('/api/trusted-contacts/:id', async (req, res) => {
+    const contactId = parseInt(req.params.id, 10);
+    const targetUserId = req.query.userId ? parseInt(req.query.userId, 10) : null;
+    const actorUserId = parseInt(req.query.actorUserId || req.body?.actorUserId || req.user?.id || targetUserId, 10);
+
+    if (isNaN(contactId)) {
+        return res.status(400).json({ success: false, error: 'Invalid contact id.' });
+    }
+
+    const dbClient = await pool.connect();
+    try {
+        const existingRes = await dbClient.query(
+            'SELECT id, user_id, name, phone_number FROM trusted_contacts WHERE id = $1',
+            [contactId]
+        );
+        if (existingRes.rowCount === 0) {
+            return res.status(404).json({ success: false, error: 'Trusted contact not found.' });
+        }
+
+        const row = existingRes.rows[0];
+        const resolvedTargetId = targetUserId || row.user_id;
+        if (targetUserId && Number(row.user_id) !== Number(targetUserId)) {
+            return res.status(404).json({ success: false, error: 'Trusted contact not found for user.' });
+        }
+
+        const actor = await resolveActorRole(dbClient, resolvedTargetId, actorUserId);
+        const allowed = await canManageTrustedContacts(dbClient, actorUserId, resolvedTargetId, {
+            requirePrimaryForProtectee: true
+        });
+        if (!allowed) {
+            return res.status(403).json({
+                success: false,
+                error: 'Only the account owner or Primary Guardian can delete trusted contacts.'
+            });
+        }
+
+        await dbClient.query('DELETE FROM trusted_contacts WHERE id = $1', [contactId]);
+
+        await logAuditEvent(dbClient, {
+            dependentUserId: resolvedTargetId,
+            performedByUserId: actorUserId,
+            role: actor.role,
+            actionType: 'DELETE_TRUSTED_CONTACT',
+            changes: { contactId: row.id, name: row.name, phoneNumber: row.phone_number }
+        });
+
+        return res.json({ success: true, deletedContactId: contactId });
+    } catch (err) {
+        console.error('Error deleting trusted contact:', err);
+        return res.status(500).json({ success: false, error: 'Failed to delete trusted contact.' });
+    } finally {
+        dbClient.release();
+    }
+});
+
 app.post('/api/guardians/contacts', async (req, res) => {
     const {
         userId,
@@ -1719,6 +1885,21 @@ app.post('/api/guardians/contacts', async (req, res) => {
         }
 
         const normalizedPhone = toE164(resolvedPhoneRaw) || resolvedPhoneRaw;
+
+        if (isGuardian) {
+            const selfCheck = await dbClient.query(
+                `SELECT id FROM users
+                 WHERE id = $1
+                   AND (owner_phone = $2 OR phone_number = $2)`,
+                [resolvedTargetUserId, normalizedPhone]
+            );
+            if (selfCheck.rowCount > 0) {
+                return res.status(400).json({
+                    success: false,
+                    error: 'A user cannot be assigned as their own guardian.'
+                });
+            }
+        }
 
         const contactResult = await dbClient.query(
             `INSERT INTO trusted_contacts (user_id, name, phone_number, relationship, is_guardian, is_primary)
@@ -1906,14 +2087,28 @@ app.delete('/api/guardians/contacts/:contactId', async (req, res) => {
 
 app.post('/api/trusted-contacts/bulk', async (req, res) => {
     const { userId, contacts } = req.body;
+    const targetUserId = parseInt(userId, 10);
+    const actorUserId = parseInt(req.body.actorUserId || req.user?.id || targetUserId, 10);
 
-    if (!userId || !contacts || !Array.isArray(contacts)) {
+    if (!targetUserId || isNaN(targetUserId) || !contacts || !Array.isArray(contacts)) {
         return res.status(400).json({ error: 'userId and contacts array are required.' });
     }
 
     const client = await pool.connect();
     try {
         await client.query('BEGIN');
+
+        const allowed = await canManageTrustedContacts(client, actorUserId, targetUserId, {
+            requirePrimaryForProtectee: true
+        });
+        if (!allowed) {
+            await client.query('ROLLBACK');
+            return res.status(403).json({
+                success: false,
+                error: 'Not authorized to bulk-sync trusted contacts for this account.'
+            });
+        }
+
         for (const contact of contacts) {
             let rawPhone = '';
             if (Array.isArray(contact.phone_numbers) && contact.phone_numbers.length > 0) {
@@ -1934,7 +2129,7 @@ app.post('/api/trusted-contacts/bulk', async (req, res) => {
                 ON CONFLICT DO NOTHING
             `;
             await client.query(query, [
-                userId,
+                targetUserId,
                 contact.name,
                 phone,
                 contact.is_guardian || false,
@@ -2094,23 +2289,38 @@ app.patch('/api/trusted-contacts/:contactId/primary', async (req, res) => {
     }
 });
 
-app.put('/api/trusted_contacts/:id', async (req, res) => {
+async function handleUpdateTrustedContact(req, res) {
     const contactId = req.params.id;
-    const { name, phone_number, relationship, is_guardian, is_primary } = req.body;
+    const { name, phone_number, relationship, is_guardian, is_primary, userId, actorUserId } = req.body;
     let dbClient = null;
 
     try {
         dbClient = await pool.connect();
 
+        const existingRes = await dbClient.query('SELECT user_id FROM trusted_contacts WHERE id = $1', [contactId]);
+        if (existingRes.rows.length === 0) {
+            return res.status(404).json({ error: 'Trusted contact not found' });
+        }
+
+        const ownerUserId = existingRes.rows[0].user_id;
+        const targetUserId = userId ? parseInt(userId, 10) : ownerUserId;
+        const effectiveActorId = parseInt(actorUserId || req.user?.id || targetUserId, 10);
+
+        const allowed = await canManageTrustedContacts(dbClient, effectiveActorId, targetUserId, {
+            requirePrimaryForProtectee: true
+        });
+        if (!allowed) {
+            return res.status(403).json({
+                success: false,
+                error: 'Not authorized to update this trusted contact.'
+            });
+        }
+
         if (is_primary) {
-            const contactCheck = await dbClient.query('SELECT user_id FROM trusted_contacts WHERE id = $1', [contactId]);
-            if (contactCheck.rows.length > 0) {
-                const userId = contactCheck.rows[0].user_id;
-                await dbClient.query(
-                    'UPDATE trusted_contacts SET is_primary = false WHERE user_id = $1 AND id != $2',
-                    [userId, contactId]
-                );
-            }
+            await dbClient.query(
+                'UPDATE trusted_contacts SET is_primary = false WHERE user_id = $1 AND id != $2',
+                [ownerUserId, contactId]
+            );
         }
 
         const updateQuery = await dbClient.query(
@@ -2126,10 +2336,6 @@ app.put('/api/trusted_contacts/:id', async (req, res) => {
             [name, phone_number, relationship, is_guardian, is_primary, contactId]
         );
 
-        if (updateQuery.rows.length === 0) {
-            return res.status(404).json({ error: 'Trusted contact not found' });
-        }
-
         res.json({
             success: true,
             message: 'Contact updated successfully',
@@ -2143,7 +2349,9 @@ app.put('/api/trusted_contacts/:id', async (req, res) => {
             dbClient.release();
         }
     }
-});
+}
+
+app.put(['/api/trusted-contacts/:id', '/api/trusted_contacts/:id'], handleUpdateTrustedContact);
 
 // ----------------------------------------------------
 // Asynchronous Caller Line-Type & Risk Evaluation
