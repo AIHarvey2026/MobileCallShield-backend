@@ -1616,7 +1616,15 @@ app.get('/api/trusted-contacts/:targetUserId', async (req, res) => {
         );
 
         const contactsResult = await pool.query(
-            `SELECT id, user_id, name, phone_number, relationship, is_guardian, is_primary, created_at
+            `SELECT
+                id,
+                user_id,
+                name,
+                phone_number,
+                COALESCE(to_jsonb(trusted_contacts)->>'relationship', 'Family') AS relationship,
+                COALESCE(is_guardian, false) AS is_guardian,
+                COALESCE(is_primary, false) AS is_primary,
+                to_jsonb(trusted_contacts)->>'created_at' AS created_at
              FROM public.trusted_contacts
              WHERE user_id = $1
              ORDER BY name ASC, id ASC`,
@@ -1635,10 +1643,11 @@ app.get('/api/trusted-contacts/:targetUserId', async (req, res) => {
             contacts: contactsResult.rows
         });
     } catch (err) {
-        console.error('Error fetching trusted contacts:', err);
+        console.error('Error fetching trusted contacts:', err.message, err);
         return res.status(500).json({
             success: false,
-            error: 'Database error loading trusted contacts'
+            error: 'Database error loading trusted contacts',
+            details: err.message
         });
     }
 });
